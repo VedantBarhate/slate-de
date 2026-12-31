@@ -1,0 +1,13 @@
+[package]
+name = "slate-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+slate-core = { path = "../slate-core" }
+slate-ui = { path = "../slate-ui" }
+slate-win32 = { path = "../slate-win32" }

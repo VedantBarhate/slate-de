@@ -1,0 +1,39 @@
+# Slate default configuration
+# See PROJECT.md for full specification.
+
+[general]
+# Global shortcut to toggle between Windows mode and Slate mode.
+toggle_hotkey = "Ctrl+Alt+Space"
+start_at_login = false
+reduced_motion = false
+
+[theme]
+mode = "dark"
+background = "#0B0D10"
+surface = "#14171C"
+raised_surface = "#1C2027"
+border = "#2B313B"
+text_primary = "#F0F2F5"
+text_secondary = "#A0A8B5"
+
+# Accent preset or custom HEX color.
+# Presets: violet (#9B7CFA), blue (#479BFF), cyan (#22D3EE), emerald (#34D399),
+#          amber (#F5B942), crimson (#F05263), rose (#F472B6), silver (#C5CBD4)
+accent = "#9B7CFA"
+
+[top_bar]
+enabled = true
+height_px = 32
+show_clock = true
+show_workspaces = true
+show_notifications = true
+show_system_tray = true
+
+[dock]
+enabled = true
+floating = true
+auto_hide_when_apps_visible = true
+edge_reveal_px = 4
+reveal_delay_ms = 120
+hide_delay_ms = 350
+pinned_apps = []

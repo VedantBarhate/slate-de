@@ -1,0 +1,12 @@
+[package]
+name = "slate-win32"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+slate-core = { path = "../slate-core" }
+# Add `windows` crate (windows-rs) features here when implementing Phase 0 Win32 calls.

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/slate-core",
+    "crates/slate-win32",
+    "crates/slate-ui",
+    "crates/slate-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+# license = "TBD" # Decide before public release
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = "warn"
