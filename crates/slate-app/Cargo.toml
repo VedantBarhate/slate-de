@@ -11,3 +11,5 @@ workspace = true
 slate-core = { path = "../slate-core" }
 slate-ui = { path = "../slate-ui" }
 slate-win32 = { path = "../slate-win32" }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

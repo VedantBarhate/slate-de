@@ -1,5 +1,11 @@
 //! Platform-agnostic core types for Slate: mode state machine, theme tokens,
-//! and shared service contracts.
+//! configuration loading, hotkey parsing, and shared service contracts.
+
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+use serde::Deserialize;
 
 /// Active desktop environment mode within the current Windows session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,6 +54,19 @@ impl ModeController {
         Ok(target)
     }
 
+    /// Begin transitioning to a specific target mode.
+    pub fn begin_transition(&mut self, target: DesktopMode) -> Result<(), ModeError> {
+        if self.mode == DesktopMode::Transitioning {
+            return Err(ModeError::TransitionInProgress);
+        }
+        if target == DesktopMode::Transitioning {
+            return Err(ModeError::TransitionInProgress);
+        }
+        self.mode = DesktopMode::Transitioning;
+        self.pending_target = Some(target);
+        Ok(())
+    }
+
     /// Commit the pending transition.
     pub fn commit(&mut self) {
         if let Some(target) = self.pending_target.take() {
@@ -62,28 +81,329 @@ impl ModeController {
     }
 }
 
-/// Default dark theme tokens matching `config/defaults.toml`.
+/// Errors encountered while loading or validating Slate configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    Io(String),
+    Parse(String),
+    InvalidColor(String),
+    InvalidHotkey(String),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(msg) => write!(f, "config I/O error: {msg}"),
+            Self::Parse(msg) => write!(f, "config parse error: {msg}"),
+            Self::InvalidColor(val) => write!(f, "invalid hex color '{val}' (expected #RRGGBB)"),
+            Self::InvalidHotkey(val) => write!(f, "invalid hotkey specification '{val}'"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// RGB color parsed from `#RRGGBB`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorRgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl ColorRgb {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    /// Parse a `#RRGGBB` (or `RRGGBB`) hex string.
+    pub fn parse_hex(input: &str) -> Result<Self, ConfigError> {
+        let trimmed = input.trim();
+        let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        if hex.len() != 6 || !hex.is_ascii() {
+            return Err(ConfigError::InvalidColor(trimmed.to_string()));
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16)
+            .map_err(|_| ConfigError::InvalidColor(trimmed.to_string()))?;
+        let g = u8::from_str_radix(&hex[2..4], 16)
+            .map_err(|_| ConfigError::InvalidColor(trimmed.to_string()))?;
+        let b = u8::from_str_radix(&hex[4..6], 16)
+            .map_err(|_| ConfigError::InvalidColor(trimmed.to_string()))?;
+        Ok(Self { r, g, b })
+    }
+
+    /// Convert to Windows GDI `COLORREF` (`0x00BBGGRR`).
+    pub const fn to_colorref_bgr(self) -> u32 {
+        ((self.b as u32) << 16) | ((self.g as u32) << 8) | (self.r as u32)
+    }
+}
+
+/// Primary key component of a global hotkey binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyKey {
+    Space,
+    Enter,
+    Escape,
+    Tab,
+    /// Uppercase ASCII letter (`A`–`Z`) or digit (`0`–`9`).
+    Char(char),
+    /// Function key `F1`–`F12`.
+    Function(u8),
+}
+
+/// Parsed global hotkey specification (e.g. `"Ctrl+Alt+Space"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeySpec {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub key: HotkeyKey,
+}
+
+impl HotkeySpec {
+    /// Default toggle shortcut: `Ctrl+Alt+Space`.
+    pub const fn default_toggle() -> Self {
+        Self {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            win: false,
+            key: HotkeyKey::Space,
+        }
+    }
+
+    /// Parse a `+`-separated hotkey string such as `"Ctrl+Alt+Space"`.
+    pub fn parse(input: &str) -> Result<Self, ConfigError> {
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut shift = false;
+        let mut win = false;
+        let mut key: Option<HotkeyKey> = None;
+
+        for raw_part in input.split('+') {
+            let part = raw_part.trim();
+            if part.is_empty() {
+                return Err(ConfigError::InvalidHotkey(input.to_string()));
+            }
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => ctrl = true,
+                "alt" => alt = true,
+                "shift" => shift = true,
+                "win" | "super" | "meta" => win = true,
+                "space" => key = set_once(key, HotkeyKey::Space, input)?,
+                "enter" | "return" => key = set_once(key, HotkeyKey::Enter, input)?,
+                "esc" | "escape" => key = set_once(key, HotkeyKey::Escape, input)?,
+                "tab" => key = set_once(key, HotkeyKey::Tab, input)?,
+                other => {
+                    if other.len() == 1 {
+                        let ch = other.as_bytes()[0] as char;
+                        if ch.is_ascii_alphanumeric() {
+                            key = set_once(key, HotkeyKey::Char(ch.to_ascii_uppercase()), input)?;
+                        } else {
+                            return Err(ConfigError::InvalidHotkey(input.to_string()));
+                        }
+                    } else if let Some(num_str) = other.strip_prefix('f') {
+                        let num = num_str
+                            .parse::<u8>()
+                            .map_err(|_| ConfigError::InvalidHotkey(input.to_string()))?;
+                        if (1..=12).contains(&num) {
+                            key = set_once(key, HotkeyKey::Function(num), input)?;
+                        } else {
+                            return Err(ConfigError::InvalidHotkey(input.to_string()));
+                        }
+                    } else {
+                        return Err(ConfigError::InvalidHotkey(input.to_string()));
+                    }
+                }
+            }
+        }
+
+        let key = key.ok_or_else(|| ConfigError::InvalidHotkey(input.to_string()))?;
+        if !ctrl && !alt && !shift && !win {
+            return Err(ConfigError::InvalidHotkey(input.to_string()));
+        }
+
+        Ok(Self {
+            ctrl,
+            alt,
+            shift,
+            win,
+            key,
+        })
+    }
+}
+
+fn set_once(
+    slot: Option<HotkeyKey>,
+    value: HotkeyKey,
+    raw: &str,
+) -> Result<Option<HotkeyKey>, ConfigError> {
+    if slot.is_some() {
+        Err(ConfigError::InvalidHotkey(raw.to_string()))
+    } else {
+        Ok(Some(value))
+    }
+}
+
+impl fmt::Display for HotkeySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.ctrl {
+            f.write_str("Ctrl+")?;
+        }
+        if self.alt {
+            f.write_str("Alt+")?;
+        }
+        if self.shift {
+            f.write_str("Shift+")?;
+        }
+        if self.win {
+            f.write_str("Win+")?;
+        }
+        match self.key {
+            HotkeyKey::Space => f.write_str("Space"),
+            HotkeyKey::Enter => f.write_str("Enter"),
+            HotkeyKey::Escape => f.write_str("Escape"),
+            HotkeyKey::Tab => f.write_str("Tab"),
+            HotkeyKey::Char(c) => write!(f, "{c}"),
+            HotkeyKey::Function(n) => write!(f, "F{n}"),
+        }
+    }
+}
+
+/// Top-level Slate configuration matching `config/defaults.toml`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SlateConfig {
+    pub general: GeneralConfig,
+    pub theme: ThemePalette,
+    pub top_bar: TopBarConfig,
+    pub dock: DockConfig,
+}
+
+impl SlateConfig {
+    pub fn from_toml_str(contents: &str) -> Result<Self, ConfigError> {
+        toml::from_str(contents).map_err(|err| ConfigError::Parse(err.to_string()))
+    }
+
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let contents =
+            fs::read_to_string(path.as_ref()).map_err(|err| ConfigError::Io(err.to_string()))?;
+        Self::from_toml_str(&contents)
+    }
+
+    /// Load configuration from `path`, falling back to built-in defaults on error.
+    pub fn load_or_default(path: impl AsRef<Path>) -> (Self, Option<ConfigError>) {
+        match Self::load_from_path(path) {
+            Ok(cfg) => (cfg, None),
+            Err(err) => (Self::default(), Some(err)),
+        }
+    }
+}
+
+/// General behavior and shortcut settings.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub toggle_hotkey: String,
+    pub start_at_login: bool,
+    pub reduced_motion: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            toggle_hotkey: "Ctrl+Alt+Space".to_string(),
+            start_at_login: false,
+            reduced_motion: false,
+        }
+    }
+}
+
+/// Default dark theme tokens matching `config/defaults.toml`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ThemePalette {
-    pub background: &'static str,
-    pub surface: &'static str,
-    pub raised_surface: &'static str,
-    pub border: &'static str,
-    pub text_primary: &'static str,
-    pub text_secondary: &'static str,
-    pub accent: &'static str,
+    pub mode: String,
+    pub background: String,
+    pub surface: String,
+    pub raised_surface: String,
+    pub border: String,
+    pub text_primary: String,
+    pub text_secondary: String,
+    pub accent: String,
 }
 
 impl Default for ThemePalette {
     fn default() -> Self {
         Self {
-            background: "#0B0D10",
-            surface: "#14171C",
-            raised_surface: "#1C2027",
-            border: "#2B313B",
-            text_primary: "#F0F2F5",
-            text_secondary: "#A0A8B5",
-            accent: "#9B7CFA",
+            mode: "dark".to_string(),
+            background: "#0B0D10".to_string(),
+            surface: "#14171C".to_string(),
+            raised_surface: "#1C2027".to_string(),
+            border: "#2B313B".to_string(),
+            text_primary: "#F0F2F5".to_string(),
+            text_secondary: "#A0A8B5".to_string(),
+            accent: "#9B7CFA".to_string(),
+        }
+    }
+}
+
+impl ThemePalette {
+    /// Parse `background` into an RGB color, falling back to `#0B0D10`.
+    pub fn background_rgb(&self) -> ColorRgb {
+        ColorRgb::parse_hex(&self.background).unwrap_or(ColorRgb::new(0x0B, 0x0D, 0x10))
+    }
+}
+
+/// Persistent top bar configuration.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TopBarConfig {
+    pub enabled: bool,
+    pub height_px: u32,
+    pub show_clock: bool,
+    pub show_workspaces: bool,
+    pub show_notifications: bool,
+    pub show_system_tray: bool,
+}
+
+impl Default for TopBarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            height_px: 32,
+            show_clock: true,
+            show_workspaces: true,
+            show_notifications: true,
+            show_system_tray: true,
+        }
+    }
+}
+
+/// Floating bottom application dock configuration.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DockConfig {
+    pub enabled: bool,
+    pub floating: bool,
+    pub auto_hide_when_apps_visible: bool,
+    pub edge_reveal_px: u32,
+    pub reveal_delay_ms: u32,
+    pub hide_delay_ms: u32,
+    pub pinned_apps: Vec<String>,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            floating: true,
+            auto_hide_when_apps_visible: true,
+            edge_reveal_px: 4,
+            reveal_delay_ms: 120,
+            hide_delay_ms: 350,
+            pinned_apps: Vec::new(),
         }
     }
 }
@@ -106,5 +426,36 @@ mod tests {
 
         ctrl.recover_to_windows();
         assert_eq!(ctrl.mode(), DesktopMode::Windows);
+    }
+
+    #[test]
+    fn parses_repo_defaults_toml() {
+        let raw = include_str!("../../../config/defaults.toml");
+        let parsed = SlateConfig::from_toml_str(raw).expect("defaults.toml should parse");
+        assert_eq!(parsed, SlateConfig::default());
+    }
+
+    #[test]
+    fn parses_hex_and_converts_to_bgr() {
+        let rgb = ColorRgb::parse_hex("#0B0D10").expect("valid hex");
+        assert_eq!(rgb, ColorRgb::new(0x0B, 0x0D, 0x10));
+        assert_eq!(rgb.to_colorref_bgr(), 0x0010_0D0B);
+        assert!(ColorRgb::parse_hex("#XYZ").is_err());
+    }
+
+    #[test]
+    fn parses_hotkeys() {
+        let hk = HotkeySpec::parse("Ctrl+Alt+Space").expect("valid hotkey");
+        assert_eq!(hk, HotkeySpec::default_toggle());
+        assert_eq!(hk.to_string(), "Ctrl+Alt+Space");
+
+        let fk = HotkeySpec::parse("ctrl + shift + f9").expect("valid function hotkey");
+        assert!(fk.ctrl && fk.shift && !fk.alt && !fk.win);
+        assert_eq!(fk.key, HotkeyKey::Function(9));
+
+        assert!(HotkeySpec::parse("Space").is_err());
+        assert!(HotkeySpec::parse("Ctrl+Alt").is_err());
+        assert!(HotkeySpec::parse("Ctrl+A+B").is_err());
+        assert!(HotkeySpec::parse("Ctrl+F13").is_err());
     }
 }

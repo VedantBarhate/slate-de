@@ -1,25 +1,92 @@
-//! Slate desktop environment entry point (Phase 0 scaffold).
+//! Slate desktop environment entry point (Phase 0 coexisting shell).
 
-use slate_core::ModeController;
+use std::env;
+use std::path::PathBuf;
+
+use slate_core::{HotkeySpec, SlateConfig};
 use slate_ui::ShellConfig;
-use slate_win32::PlatformCapabilities;
+use slate_win32::{run_phase0_shell, Phase0Config, PlatformCapabilities};
+use tracing::{error, info, warn};
+use tracing_subscriber::EnvFilter;
+
+fn init_logging() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+}
+
+fn find_default_config_path() -> PathBuf {
+    let relative = PathBuf::from("config").join("defaults.toml");
+    if relative.exists() {
+        return relative;
+    }
+    if let Ok(exe_path) = env::current_exe() {
+        if let Some(dir) = exe_path.parent() {
+            let beside_exe = dir.join("config").join("defaults.toml");
+            if beside_exe.exists() {
+                return beside_exe;
+            }
+        }
+    }
+    relative
+}
 
 fn main() {
-    let caps = PlatformCapabilities::detect();
-    let shell = ShellConfig::default();
-    let mut controller = ModeController::new();
+    init_logging();
 
-    println!(
-        "Slate v{} (Phase 0 scaffold) — windows={} accent={}",
-        env!("CARGO_PKG_VERSION"),
-        caps.is_windows,
-        shell.theme.accent
+    let args: Vec<String> = env::args().skip(1).collect();
+    let print_config = args.iter().any(|a| a == "--print-config");
+    let start_in_slate = args.iter().any(|a| a == "--start-in-slate");
+
+    let caps = PlatformCapabilities::detect();
+    let config_path = find_default_config_path();
+    let (config, load_err) = SlateConfig::load_or_default(&config_path);
+    if let Some(err) = load_err {
+        warn!(path = %config_path.display(), %err, "Using built-in default configuration");
+    } else {
+        info!(path = %config_path.display(), "Loaded configuration");
+    }
+
+    let toggle_hotkey = match HotkeySpec::parse(&config.general.toggle_hotkey) {
+        Ok(spec) => spec,
+        Err(err) => {
+            warn!(%err, "Falling back to default toggle hotkey Ctrl+Alt+Space");
+            HotkeySpec::default_toggle()
+        }
+    };
+
+    let shell = ShellConfig::from_slate_config(&config);
+    let backdrop_color = shell.theme.background_rgb();
+
+    if print_config {
+        println!(
+            "Slate v{} (Phase 0) — windows={} hotkey={} backdrop={} accent={} start_in_slate={}",
+            env!("CARGO_PKG_VERSION"),
+            caps.is_windows,
+            toggle_hotkey,
+            shell.theme.background,
+            shell.theme.accent,
+            start_in_slate,
+        );
+        return;
+    }
+
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        windows = caps.is_windows,
+        hotkey = %toggle_hotkey,
+        backdrop = %shell.theme.background,
+        accent = %shell.theme.accent,
+        "Starting Slate Phase 0 controller"
     );
 
-    if let Ok(target) = controller.begin_toggle() {
-        println!("Simulated transition to {:?}", target);
-        controller.commit();
-        controller.recover_to_windows();
-        println!("Recovered to {:?}", controller.mode());
+    let phase0 = Phase0Config {
+        toggle_hotkey,
+        backdrop_color,
+        start_in_slate,
+    };
+
+    if let Err(err) = run_phase0_shell(phase0) {
+        error!(%err, "Slate Phase 0 shell failed");
+        std::process::exit(1);
     }
 }

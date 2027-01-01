@@ -1,7 +1,9 @@
 //! Safe Windows platform wrappers (Win32, DWM, WinRT, COM).
 //!
-//! Keep all `unsafe` FFI isolated behind safe, capability-checked functions in
-//! this crate once `windows-rs` is wired up in Phase 0.
+//! All `unsafe` FFI in Slate is isolated inside this crate behind safe,
+//! capability-checked functions.
+
+use slate_core::{ColorRgb, HotkeySpec};
 
 /// Describes whether the current host supports native Windows shell operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,4 +17,57 @@ impl PlatformCapabilities {
             is_windows: cfg!(target_os = "windows"),
         }
     }
+}
+
+/// Configuration for the Phase 0 native Win32 shell controller.
+#[derive(Debug, Clone, Copy)]
+pub struct Phase0Config {
+    pub toggle_hotkey: HotkeySpec,
+    pub backdrop_color: ColorRgb,
+    pub start_in_slate: bool,
+}
+
+impl Default for Phase0Config {
+    fn default() -> Self {
+        Self {
+            toggle_hotkey: HotkeySpec::default_toggle(),
+            backdrop_color: ColorRgb::new(0x0B, 0x0D, 0x10),
+            start_in_slate: false,
+        }
+    }
+}
+
+/// Errors returned by the native Win32 Phase 0 controller.
+#[derive(Debug)]
+pub struct PlatformError {
+    pub message: String,
+}
+
+impl std::fmt::Display for PlatformError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PlatformError {}
+
+#[cfg(target_os = "windows")]
+mod imp;
+
+/// Run the Phase 0 coexisting-shell event loop (controller window, global
+/// toggle hotkey, system tray menu, and non-activating dark backdrop stacked
+/// below normal application windows).
+///
+/// Always cleans up Slate-owned surfaces, tray icon, and hotkey registration
+/// before returning.
+#[cfg(target_os = "windows")]
+pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
+    imp::run_phase0_shell(config)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn run_phase0_shell(_config: Phase0Config) -> Result<(), PlatformError> {
+    Err(PlatformError {
+        message: "Slate Win32 shell requires Windows".to_string(),
+    })
 }
