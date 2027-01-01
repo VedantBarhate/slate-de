@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3840 2160" width="3840" height="2160">
+  <defs>
+    
+    <radialGradient id="bg-glow" cx="55%" cy="62%" r="70%" fx="55%" fy="62%">
+      <stop offset="0%" stop-color="#19212c" />
+      <stop offset="45%" stop-color="#0f141c" />
+      <stop offset="100%" stop-color="#080b10" />
+    </radialGradient>
+
+    
+    <radialGradient id="warm-glow" cx="68%" cy="72%" r="28%">
+      <stop offset="0%" stop-color="#d4845a" stop-opacity="0.38" />
+      <stop offset="45%" stop-color="#9c5e4c" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#0f141c" stop-opacity="0" />
+    </radialGradient>
+
+    
+    <radialGradient id="cool-glow" cx="58%" cy="56%" r="30%">
+      <stop offset="0%" stop-color="#7c7ea8" stop-opacity="0.22" />
+      <stop offset="55%" stop-color="#3c4459" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#0f141c" stop-opacity="0" />
+    </radialGradient>
+
+    
+    <linearGradient id="facet-left-main" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0c1016" />
+      <stop offset="55%" stop-color="#1c222d" />
+      <stop offset="100%" stop-color="#2a3240" />
+    </linearGradient>
+
+    <linearGradient id="facet-left-top" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#141922" />
+      <stop offset="60%" stop-color="#2c3342" />
+      <stop offset="100%" stop-color="#4e5368" />
+    </linearGradient>
+
+    <linearGradient id="facet-ridge-upper" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#232836" />
+      <stop offset="65%" stop-color="#45485b" />
+      <stop offset="100%" stop-color="#69687a" />
+    </linearGradient>
+
+    <linearGradient id="facet-ridge-lower" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2b303e" />
+      <stop offset="50%" stop-color="#6d5d63" />
+      <stop offset="100%" stop-color="#9e7f74" />
+    </linearGradient>
+
+    <linearGradient id="facet-right-slope" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1f2531" />
+      <stop offset="50%" stop-color="#161b24" />
+      <stop offset="100%" stop-color="#0d1118" />
+    </linearGradient>
+
+    <linearGradient id="facet-bottom-right" x1="0%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#5e443e" />
+      <stop offset="28%" stop-color="#2a2832" />
+      <stop offset="70%" stop-color="#141820" />
+      <stop offset="100%" stop-color="#0b0e14" />
+    </linearGradient>
+
+    <linearGradient id="facet-bottom-mid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#262c38" />
+      <stop offset="60%" stop-color="#151922" />
+      <stop offset="100%" stop-color="#0c0f15" />
+    </linearGradient>
+
+    <linearGradient id="edge-highlight" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#4e586e" stop-opacity="0.1" />
+      <stop offset="50%" stop-color="#8b889e" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#d4b4a2" stop-opacity="0.2" />
+    </linearGradient>
+  </defs>
+
+  
+  <rect width="3840" height="2160" fill="url(#bg-glow)" />
+
+  
+  <rect width="3840" height="2160" fill="url(#cool-glow)" />
+  <rect width="3840" height="2160" fill="url(#warm-glow)" />
+
+  
+  <polygon points="2220,1380 2828,832 3840,660 3840,1400" fill="#181e28" />
+
+  
+  <polygon points="2740,1595 3840,485 3840,2160 2200,2160" fill="url(#facet-right-slope)" />
+
+  
+  <polygon points="2220,1380 2828,832 2560,1360" fill="url(#facet-ridge-upper)" />
+
+  
+  <polygon points="380,2160 1545,1492 2560,1360 2740,1595 1620,2160" fill="url(#facet-left-main)" />
+
+  
+  <polygon points="2560,1360 3440,810 2740,1595" fill="url(#facet-ridge-lower)" />
+
+  
+  <polygon points="1545,1492 2560,1360 2740,1595" fill="url(#facet-left-top)" />
+
+  
+  <polygon points="1780,2160 3180,1325 3840,1275 3840,2160" fill="url(#facet-bottom-right)" />
+
+  
+  <polygon points="380,2160 1545,1492 1820,2160" fill="#11161e" />
+
+  
+  <polyline points="1545,1492 2560,1360 3440,810" fill="none" stroke="url(#edge-highlight)" stroke-width="2" />
+  <line x1="2560" y1="1360" x2="2740" y2="1595" stroke="#857882" stroke-opacity="0.3" stroke-width="1.5" />
+  <line x1="2220" y1="1380" x2="2828" y2="832" stroke="#787d99" stroke-opacity="0.25" stroke-width="1.5" />
+  <polyline points="1780,2160 3180,1325 3840,1275" fill="none" stroke="#c88d72" stroke-opacity="0.22" stroke-width="1.5" />
+</svg>

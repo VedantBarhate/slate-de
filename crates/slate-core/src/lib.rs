@@ -332,6 +332,7 @@ pub struct ThemePalette {
     pub text_primary: String,
     pub text_secondary: String,
     pub accent: String,
+    pub wallpaper: Option<String>,
 }
 
 impl Default for ThemePalette {
@@ -345,6 +346,7 @@ impl Default for ThemePalette {
             text_primary: "#F0F2F5".to_string(),
             text_secondary: "#A0A8B5".to_string(),
             accent: "#9B7CFA".to_string(),
+            wallpaper: Some("assets/wallpapers/default.svg".to_string()),
         }
     }
 }

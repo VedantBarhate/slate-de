@@ -2,13 +2,21 @@
 //! - Hidden message-loop controller window
 //! - Global toggle hotkey (`RegisterHotKey` / `UnregisterHotKey`) with fallback
 //! - System tray icon & context menu (Enter/Return, Recover, Exit)
-//! - Dark desktop backdrop `HWND` strictly stacked below normal app windows
+//! - Dark desktop backdrop `HWND` strictly stacked below normal app windows,
+//!   with optional wallpaper rendering (SVG/PNG/JPEG) and solid-color fallback.
 
-use slate_core::{DesktopMode, HotkeyKey, HotkeySpec, ModeController};
+use std::path::PathBuf;
+use std::ptr;
+
+use slate_core::{ColorRgb, DesktopMode, HotkeyKey, HotkeySpec, ModeController};
 use tracing::{error, info, warn};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HGDIOBJ};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
+    DeleteObject, EndPaint, InvalidateRect, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -25,11 +33,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, GWLP_USERDATA, HWND_BOTTOM, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING,
     MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
     SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOWPOS, WM_ACTIVATE,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_NCCREATE, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
+use crate::wallpaper::render_wallpaper_bgra;
 use crate::{Phase0Config, PlatformError};
 
 const HOTKEY_ID_TOGGLE: i32 = 1;
@@ -42,6 +51,63 @@ const MENU_ID_EXIT: usize = 1003;
 
 const CONTROLLER_CLASS: PCWSTR = w!("SlatePhase0ControllerWindow");
 const BACKDROP_CLASS: PCWSTR = w!("SlatePhase0BackdropWindow");
+
+struct BackdropState {
+    wallpaper_path: Option<PathBuf>,
+    fallback_color: ColorRgb,
+    bitmap: HBITMAP,
+    width: i32,
+    height: i32,
+}
+
+impl BackdropState {
+    fn rebuild_bitmap(&mut self, width: i32, height: i32) {
+        self.release_bitmap();
+        self.width = width;
+        self.height = height;
+
+        let Some(path) = self.wallpaper_path.as_deref() else {
+            return;
+        };
+        if width <= 0 || height <= 0 {
+            return;
+        }
+
+        let pixels =
+            match render_wallpaper_bgra(path, width as u32, height as u32, self.fallback_color) {
+                Ok(px) => px,
+                Err(err) => {
+                    warn!(path = %path.display(), %err, "Falling back to solid backdrop color");
+                    return;
+                }
+            };
+
+        match create_dib_bitmap(&pixels, width, height) {
+            Ok(bmp) => {
+                self.bitmap = bmp;
+                info!(
+                    path = %path.display(),
+                    width,
+                    height,
+                    "Rendered Slate wallpaper"
+                );
+            }
+            Err(err) => {
+                warn!(%err, "Failed to create wallpaper DIB; using solid backdrop color");
+            }
+        }
+    }
+
+    fn release_bitmap(&mut self) {
+        if !self.bitmap.is_invalid() {
+            // SAFETY: `bitmap` was created by `CreateDIBSection` and is owned here.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ::from(self.bitmap));
+            }
+            self.bitmap = HBITMAP::default();
+        }
+    }
+}
 
 struct ShellState {
     mode: ModeController,
@@ -151,9 +217,19 @@ impl ShellState {
 
 pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
     let instance = get_module_instance()?;
-    register_window_classes(instance, config)?;
+    register_window_classes(instance, &config)?;
 
     let (width, height) = primary_screen_size();
+
+    let mut backdrop_state = Box::new(BackdropState {
+        wallpaper_path: config.wallpaper_path,
+        fallback_color: config.backdrop_color,
+        bitmap: HBITMAP::default(),
+        width,
+        height,
+    });
+    backdrop_state.rebuild_bitmap(width, height);
+    let backdrop_state_ptr: *mut BackdropState = &mut *backdrop_state;
 
     // SAFETY: `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` keeps the backdrop off the
     // taskbar/Alt+Tab and prevents it from stealing focus from real apps.
@@ -170,11 +246,14 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
             None,
             None,
             Some(instance),
-            None,
+            Some(backdrop_state_ptr.cast()),
         )
     }
-    .map_err(|err| PlatformError {
-        message: format!("Failed to create backdrop window: {err}"),
+    .map_err(|err| {
+        backdrop_state.release_bitmap();
+        PlatformError {
+            message: format!("Failed to create backdrop window: {err}"),
+        }
     })?;
 
     let mut state = Box::new(ShellState {
@@ -208,6 +287,7 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
         Ok(hwnd) => hwnd,
         Err(err) => {
             state.cleanup();
+            backdrop_state.release_bitmap();
             return Err(PlatformError {
                 message: format!("Failed to create controller window: {err}"),
             });
@@ -240,6 +320,7 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
 
     if !state.tray_added && !state.hotkey_registered {
         state.cleanup();
+        backdrop_state.release_bitmap();
         unsafe {
             let _ = DestroyWindow(controller_hwnd);
         }
@@ -273,7 +354,8 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
 
     // Always restore state and release Slate-owned resources before exiting.
     state.cleanup();
-    // Clear GWLP_USERDATA before `state` drops to avoid any dangling pointer.
+    backdrop_state.release_bitmap();
+    // Clear GWLP_USERDATA before stack-owned states drop to avoid dangling pointers.
     unsafe {
         SetWindowLongPtrW(controller_hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(controller_hwnd);
@@ -281,6 +363,45 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
 
     info!("Slate Phase 0 exited cleanly; Windows Explorer untouched");
     Ok(())
+}
+
+fn create_dib_bitmap(bgra: &[u8], width: i32, height: i32) -> Result<HBITMAP, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "wallpaper buffer size overflow".to_string())?;
+    if bgra.len() != expected {
+        return Err("wallpaper pixel buffer size mismatch".to_string());
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // Negative height creates a top-down DIB matching our pixel order.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+    // SAFETY: `CreateDIBSection` allocates a 32-bit BGRA bitmap and returns a
+    // valid writable pointer in `bits` on success.
+    let bmp = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+        .map_err(|err| format!("CreateDIBSection failed: {err}"))?;
+    if bmp.is_invalid() || bits.is_null() {
+        return Err("CreateDIBSection returned invalid bitmap".to_string());
+    }
+
+    // SAFETY: `bits` points to `expected` writable bytes allocated by GDI.
+    unsafe {
+        ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast::<u8>(), expected);
+    }
+    Ok(bmp)
 }
 
 fn get_module_instance() -> Result<HINSTANCE, PlatformError> {
@@ -291,7 +412,10 @@ fn get_module_instance() -> Result<HINSTANCE, PlatformError> {
     Ok(HINSTANCE(module.0))
 }
 
-fn register_window_classes(instance: HINSTANCE, config: Phase0Config) -> Result<(), PlatformError> {
+fn register_window_classes(
+    instance: HINSTANCE,
+    config: &Phase0Config,
+) -> Result<(), PlatformError> {
     let controller_class = WNDCLASSW {
         lpfnWndProc: Some(controller_wnd_proc),
         hInstance: instance,
@@ -524,6 +648,18 @@ unsafe extern "system" fn backdrop_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_NCCREATE {
+        // SAFETY: `lparam` points to a valid `CREATESTRUCTW` during `WM_NCCREATE`.
+        let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    // SAFETY: Pointer is cleared in `WM_DESTROY` before `backdrop_state` drops.
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BackdropState };
+
     match msg {
         WM_WINDOWPOSCHANGING => {
             let pos = lparam.0 as *mut WINDOWPOS;
@@ -550,10 +686,62 @@ unsafe extern "system" fn backdrop_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_ERASEBKGND => {
+            if !state_ptr.is_null() && !unsafe { &*state_ptr }.bitmap.is_invalid() {
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_PAINT => {
+            // SAFETY: Paired `BeginPaint` / `EndPaint` on the owning window thread.
+            unsafe {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !state_ptr.is_null() {
+                    let state = &*state_ptr;
+                    if !state.bitmap.is_invalid() {
+                        let mem_dc = CreateCompatibleDC(Some(hdc));
+                        if !mem_dc.is_invalid() {
+                            let prev = SelectObject(mem_dc, HGDIOBJ::from(state.bitmap));
+                            let _ = BitBlt(
+                                hdc,
+                                0,
+                                0,
+                                state.width,
+                                state.height,
+                                Some(mem_dc),
+                                0,
+                                0,
+                                SRCCOPY,
+                            );
+                            SelectObject(mem_dc, prev);
+                            let _ = DeleteDC(mem_dc);
+                        }
+                    }
+                }
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE => {
             let (width, height) = primary_screen_size();
+            if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
+                state.rebuild_bitmap(width, height);
+            }
             unsafe {
                 let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, width, height, SWP_NOACTIVATE);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
+                state.release_bitmap();
+            }
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
             LRESULT(0)
         }

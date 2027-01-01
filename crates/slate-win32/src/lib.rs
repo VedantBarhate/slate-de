@@ -3,6 +3,8 @@
 //! All `unsafe` FFI in Slate is isolated inside this crate behind safe,
 //! capability-checked functions.
 
+use std::path::PathBuf;
+
 use slate_core::{ColorRgb, HotkeySpec};
 
 /// Describes whether the current host supports native Windows shell operations.
@@ -20,10 +22,11 @@ impl PlatformCapabilities {
 }
 
 /// Configuration for the Phase 0 native Win32 shell controller.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Phase0Config {
     pub toggle_hotkey: HotkeySpec,
     pub backdrop_color: ColorRgb,
+    pub wallpaper_path: Option<PathBuf>,
     pub start_in_slate: bool,
 }
 
@@ -32,6 +35,7 @@ impl Default for Phase0Config {
         Self {
             toggle_hotkey: HotkeySpec::default_toggle(),
             backdrop_color: ColorRgb::new(0x0B, 0x0D, 0x10),
+            wallpaper_path: None,
             start_in_slate: false,
         }
     }
@@ -53,6 +57,7 @@ impl std::error::Error for PlatformError {}
 
 #[cfg(target_os = "windows")]
 mod imp;
+mod wallpaper;
 
 /// Run the Phase 0 coexisting-shell event loop (controller window, global
 /// toggle hotkey, system tray menu, and non-activating dark backdrop stacked

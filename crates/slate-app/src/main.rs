@@ -14,20 +14,24 @@ fn init_logging() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
-fn find_default_config_path() -> PathBuf {
-    let relative = PathBuf::from("config").join("defaults.toml");
-    if relative.exists() {
-        return relative;
+fn resolve_asset_path(raw: &str) -> PathBuf {
+    let candidate = PathBuf::from(raw);
+    if candidate.is_absolute() || candidate.exists() {
+        return candidate;
     }
     if let Ok(exe_path) = env::current_exe() {
         if let Some(dir) = exe_path.parent() {
-            let beside_exe = dir.join("config").join("defaults.toml");
+            let beside_exe = dir.join(&candidate);
             if beside_exe.exists() {
                 return beside_exe;
             }
         }
     }
-    relative
+    candidate
+}
+
+fn find_default_config_path() -> PathBuf {
+    resolve_asset_path("config/defaults.toml")
 }
 
 fn main() {
@@ -56,14 +60,24 @@ fn main() {
 
     let shell = ShellConfig::from_slate_config(&config);
     let backdrop_color = shell.theme.background_rgb();
+    let wallpaper_path = shell
+        .theme
+        .wallpaper
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(resolve_asset_path);
 
     if print_config {
         println!(
-            "Slate v{} (Phase 0) — windows={} hotkey={} backdrop={} accent={} start_in_slate={}",
+            "Slate v{} (Phase 0) — windows={} hotkey={} backdrop={} wallpaper={} accent={} start_in_slate={}",
             env!("CARGO_PKG_VERSION"),
             caps.is_windows,
             toggle_hotkey,
             shell.theme.background,
+            wallpaper_path
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none".to_string()),
             shell.theme.accent,
             start_in_slate,
         );
@@ -75,6 +89,7 @@ fn main() {
         windows = caps.is_windows,
         hotkey = %toggle_hotkey,
         backdrop = %shell.theme.background,
+        wallpaper = ?wallpaper_path,
         accent = %shell.theme.accent,
         "Starting Slate Phase 0 controller"
     );
@@ -82,6 +97,7 @@ fn main() {
     let phase0 = Phase0Config {
         toggle_hotkey,
         backdrop_color,
+        wallpaper_path,
         start_in_slate,
     };
 
