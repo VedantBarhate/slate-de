@@ -27,6 +27,7 @@ pub struct Phase0Config {
     pub toggle_hotkey: HotkeySpec,
     pub backdrop_color: ColorRgb,
     pub wallpaper_path: Option<PathBuf>,
+    pub icon_path: Option<PathBuf>,
     pub start_in_slate: bool,
 }
 
@@ -36,6 +37,7 @@ impl Default for Phase0Config {
             toggle_hotkey: HotkeySpec::default_toggle(),
             backdrop_color: ColorRgb::new(0x0B, 0x0D, 0x10),
             wallpaper_path: None,
+            icon_path: None,
             start_in_slate: false,
         }
     }

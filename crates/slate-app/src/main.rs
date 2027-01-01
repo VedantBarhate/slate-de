@@ -94,10 +94,16 @@ fn main() {
         "Starting Slate Phase 0 controller"
     );
 
+    let icon_path = {
+        let resolved = resolve_asset_path("assets/icons/slate.ico");
+        resolved.exists().then_some(resolved)
+    };
+
     let phase0 = Phase0Config {
         toggle_hotkey,
         backdrop_color,
         wallpaper_path,
+        icon_path,
         start_in_slate,
     };
 

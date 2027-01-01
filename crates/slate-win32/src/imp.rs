@@ -5,7 +5,8 @@
 //! - Dark desktop backdrop `HWND` strictly stacked below normal app windows,
 //!   with optional wallpaper rendering (SVG/PNG/JPEG) and solid-color fallback.
 
-use std::path::PathBuf;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use slate_core::{ColorRgb, DesktopMode, HotkeyKey, HotkeySpec, ModeController};
@@ -26,12 +27,13 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, LoadCursorW,
-    LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HWND_BOTTOM, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING,
-    MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, LoadCursorW, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HWND_BOTTOM,
+    IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_SEPARATOR,
+    MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
     SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOWPOS, WM_ACTIVATE,
     WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSW,
@@ -115,6 +117,8 @@ struct ShellState {
     backdrop_hwnd: HWND,
     hotkey_registered: bool,
     tray_added: bool,
+    tray_icon: HICON,
+    owns_tray_icon: bool,
 }
 
 impl ShellState {
@@ -207,6 +211,11 @@ impl ShellState {
                 self.tray_added = false;
                 info!("Removed system tray icon");
             }
+            if self.owns_tray_icon && !self.tray_icon.is_invalid() {
+                let _ = DestroyIcon(self.tray_icon);
+                self.tray_icon = HICON::default();
+                self.owns_tray_icon = false;
+            }
             if !self.backdrop_hwnd.is_invalid() {
                 let _ = DestroyWindow(self.backdrop_hwnd);
                 self.backdrop_hwnd = HWND::default();
@@ -262,6 +271,8 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
         backdrop_hwnd,
         hotkey_registered: false,
         tray_added: false,
+        tray_icon: HICON::default(),
+        owns_tray_icon: false,
     });
 
     let state_ptr: *mut ShellState = &mut *state;
@@ -297,9 +308,11 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
     state.controller_hwnd = controller_hwnd;
 
     // Register tray icon first so the user always has an exit/recovery control.
-    match add_tray_icon(controller_hwnd) {
-        Ok(()) => {
+    match add_tray_icon(controller_hwnd, config.icon_path.as_deref()) {
+        Ok((icon, owns_icon)) => {
             state.tray_added = true;
+            state.tray_icon = icon;
+            state.owns_tray_icon = owns_icon;
             info!("System tray icon ready");
         }
         Err(err) => {
@@ -531,11 +544,39 @@ fn hotkey_key_to_vk(key: HotkeyKey) -> u32 {
     }
 }
 
-fn add_tray_icon(hwnd: HWND) -> Result<(), PlatformError> {
-    // SAFETY: Loads the standard system application icon (no leak for shared icons).
-    let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.map_err(|err| PlatformError {
-        message: format!("LoadIconW failed: {err}"),
-    })?;
+fn add_tray_icon(hwnd: HWND, icon_path: Option<&Path>) -> Result<(HICON, bool), PlatformError> {
+    let mut owns_icon = false;
+    let icon = if let Some(path) = icon_path {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is null-terminated UTF-16 pointing to the icon path.
+        match unsafe {
+            LoadImageW(
+                None,
+                PCWSTR(wide.as_ptr()),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+            )
+        } {
+            Ok(handle) if !handle.is_invalid() => {
+                owns_icon = true;
+                info!(path = %path.display(), "Loaded custom Slate tray icon");
+                HICON(handle.0)
+            }
+            Ok(_) | Err(_) => {
+                warn!(path = %path.display(), "Failed to load custom tray icon; using default");
+                unsafe { LoadIconW(None, IDI_APPLICATION) }.map_err(|err| PlatformError {
+                    message: format!("LoadIconW failed: {err}"),
+                })?
+            }
+        }
+    } else {
+        // SAFETY: Loads the standard system application icon (no leak for shared icons).
+        unsafe { LoadIconW(None, IDI_APPLICATION) }.map_err(|err| PlatformError {
+            message: format!("LoadIconW failed: {err}"),
+        })?
+    };
 
     let mut tip = [0u16; 128];
     let text: Vec<u16> = "Slate Desktop Environment".encode_utf16().collect();
@@ -556,8 +597,13 @@ fn add_tray_icon(hwnd: HWND) -> Result<(), PlatformError> {
     // SAFETY: `data` is fully initialized with accurate `cbSize`.
     let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
     if ok.as_bool() {
-        Ok(())
+        Ok((icon, owns_icon))
     } else {
+        if owns_icon {
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
         Err(PlatformError {
             message: "Shell_NotifyIconW(NIM_ADD) returned false".to_string(),
         })
