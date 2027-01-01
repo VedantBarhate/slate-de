@@ -41,7 +41,6 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -75,6 +74,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::apps::discover_installed_apps;
 use crate::dock_render::render_dock_bgra;
+use crate::sys_info::{read_battery_status, SystemMonitor, SystemSnapshot};
 use crate::wallpaper::render_wallpaper_bgra;
 use crate::windows_inv::{
     close_window_gracefully, enumerate_app_windows, focus_or_restore_window,
@@ -93,6 +93,8 @@ const WM_SLATE_CYCLE_ACCENT: u32 = WM_APP + 3;
 const WM_SLATE_TOGGLE_LAUNCHER: u32 = WM_APP + 4;
 const WM_SLATE_REFRESH_WINDOWS: u32 = WM_APP + 5;
 const WM_SLATE_TOGGLE_OVERVIEW: u32 = WM_APP + 6;
+const WM_SLATE_TOGGLE_QUICK_SETTINGS: u32 = WM_APP + 7;
+const WM_SLATE_TOGGLE_DOCK_AUTOHIDE: u32 = WM_APP + 8;
 const WM_MOUSELEAVE_CODE: u32 = 0x02A3;
 
 const MENU_ID_TOGGLE: usize = 1001;
@@ -113,6 +115,7 @@ const TOP_BAR_CLASS: PCWSTR = w!("SlateTopBarWindow");
 const DOCK_CLASS: PCWSTR = w!("SlateDockWindow");
 const LAUNCHER_CLASS: PCWSTR = w!("SlateLauncherWindow");
 const OVERVIEW_CLASS: PCWSTR = w!("SlateOverviewWindow");
+const QUICK_SETTINGS_CLASS: PCWSTR = w!("SlateQuickSettingsWindow");
 
 static mut GLOBAL_CONTROLLER_HWND: isize = 0;
 
@@ -182,6 +185,9 @@ struct TopBarState {
     appbar_registered: bool,
     hover: Option<TopBarAction>,
     tracking_mouse: bool,
+    monitor: SystemMonitor,
+    snapshot: SystemSnapshot,
+    tick_count: u32,
 }
 
 impl TopBarState {
@@ -244,6 +250,8 @@ impl TopBarState {
         let (screen_w, screen_h) = primary_screen_size();
         let bar_h = top_bar_height_for_screen(screen_h);
         self.layout = TopBarLayout::compute(screen_w, bar_h);
+        self.snapshot = self.monitor.sample();
+        self.tick_count = 0;
         self.register_appbar();
         unsafe {
             let _ = SetWindowPos(
@@ -471,24 +479,44 @@ impl TopBarState {
                 );
             }
 
-            // Right: Real battery indicator if present (bold)
-            if let Some(battery_label) = read_battery_status() {
-                SetTextColor(hdc, COLORREF(text_secondary.to_colorref_bgr()));
-                let bat_w = (bar_h as f32 * 2.2).round().max(90.0) as i32;
-                let mut bat_rc = RECT {
-                    left: self.layout.accent_rect.x - bat_w - 10,
-                    top: 0,
-                    right: self.layout.accent_rect.x - 10,
-                    bottom: bar_h - 1,
-                };
-                let mut bat_text: Vec<u16> = battery_label.encode_utf16().collect();
-                let _ = DrawTextW(
-                    hdc,
-                    &mut bat_text,
-                    &mut bat_rc,
-                    DT_SINGLELINE | DT_VCENTER | DT_CENTER,
-                );
+            // Right: Live CPU / RAM / Battery status pill (opens Quick Settings)
+            let sr = self.layout.status_rect;
+            if self.hover == Some(TopBarAction::ToggleQuickSettings) {
+                let s_brush = CreateSolidBrush(COLORREF(raised.to_colorref_bgr()));
+                let s_pen = CreatePen(PS_SOLID, 1, COLORREF(border.to_colorref_bgr()));
+                let ob = SelectObject(hdc, HGDIOBJ::from(s_brush));
+                let op = SelectObject(hdc, HGDIOBJ::from(s_pen));
+                let _ = RoundRect(hdc, sr.x, sr.y, sr.x + sr.w, sr.y + sr.h, corner, corner);
+                SelectObject(hdc, ob);
+                SelectObject(hdc, op);
+                let _ = DeleteObject(HGDIOBJ::from(s_brush));
+                let _ = DeleteObject(HGDIOBJ::from(s_pen));
             }
+            SetTextColor(hdc, COLORREF(text_secondary.to_colorref_bgr()));
+            let mut status_rc = RECT {
+                left: sr.x + 6,
+                top: 0,
+                right: sr.x + sr.w - 6,
+                bottom: bar_h - 1,
+            };
+            let status_label = if let Some(bat) = read_battery_status() {
+                format!(
+                    "CPU {}%  •  RAM {}%  •  {bat}",
+                    self.snapshot.cpu_percent, self.snapshot.ram_percent
+                )
+            } else {
+                format!(
+                    "CPU {}%  •  RAM {}%",
+                    self.snapshot.cpu_percent, self.snapshot.ram_percent
+                )
+            };
+            let mut status_u16: Vec<u16> = status_label.encode_utf16().collect();
+            let _ = DrawTextW(
+                hdc,
+                &mut status_u16,
+                &mut status_rc,
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS,
+            );
 
             // Accent preset cycler button
             let ar = self.layout.accent_rect;
@@ -1579,6 +1607,326 @@ impl OverviewState {
     }
 }
 
+struct QuickSettingsState {
+    controller_hwnd: HWND,
+    hwnd: HWND,
+    theme: ThemePalette,
+    auto_hide_enabled: bool,
+    snapshot: SystemSnapshot,
+    hovered_row: Option<usize>,
+    visible: bool,
+    width: i32,
+    height: i32,
+}
+
+impl QuickSettingsState {
+    fn toggle(&mut self, snapshot: SystemSnapshot, anchor_right_x: i32, top_y: i32) {
+        if self.visible {
+            self.hide();
+        } else {
+            self.show(snapshot, anchor_right_x, top_y);
+        }
+    }
+
+    fn show(&mut self, snapshot: SystemSnapshot, anchor_right_x: i32, top_y: i32) {
+        if self.hwnd.is_invalid() {
+            return;
+        }
+        self.snapshot = snapshot;
+        self.hovered_row = None;
+        self.visible = true;
+        let x = (anchor_right_x - self.width).max(12);
+        let y = top_y + 6;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                self.width,
+                self.height,
+                windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0),
+            );
+            let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn hide(&mut self) {
+        if self.hwnd.is_invalid() || !self.visible {
+            return;
+        }
+        self.visible = false;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    fn row_labels(&self) -> [String; 6] {
+        [
+            format!("Accent Color: {}", self.theme.accent),
+            format!(
+                "Dock Auto-hide: {}",
+                if self.auto_hide_enabled { "On" } else { "Off" }
+            ),
+            "Display Settings".to_string(),
+            "Network & Wi-Fi Settings".to_string(),
+            "Sound Settings".to_string(),
+            "All Windows Settings".to_string(),
+        ]
+    }
+
+    fn activate_row(&mut self, idx: usize) {
+        match idx {
+            0 => unsafe {
+                let _ = PostMessageW(
+                    Some(self.controller_hwnd),
+                    WM_SLATE_CYCLE_ACCENT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            },
+            1 => unsafe {
+                let _ = PostMessageW(
+                    Some(self.controller_hwnd),
+                    WM_SLATE_TOGGLE_DOCK_AUTOHIDE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            },
+            2 => {
+                self.hide();
+                launch_shell_target("ms-settings:display", "Display Settings");
+            }
+            3 => {
+                self.hide();
+                launch_shell_target("ms-settings:network", "Network Settings");
+            }
+            4 => {
+                self.hide();
+                launch_shell_target("ms-settings:sound", "Sound Settings");
+            }
+            5 => {
+                self.hide();
+                launch_shell_target("ms-settings:", "Windows Settings");
+            }
+            _ => {}
+        }
+    }
+
+    fn paint(&self) {
+        if self.hwnd.is_invalid() {
+            return;
+        }
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(self.hwnd, &mut ps);
+            let mem_dc = CreateCompatibleDC(Some(hdc));
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: self.width,
+                    biHeight: -self.height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+            let dib = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .unwrap_or_default();
+            if !mem_dc.is_invalid() && !dib.is_invalid() {
+                let prev = SelectObject(mem_dc, HGDIOBJ::from(dib));
+                self.draw_contents(mem_dc);
+                let _ = BitBlt(
+                    hdc,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    Some(mem_dc),
+                    0,
+                    0,
+                    SRCCOPY,
+                );
+                SelectObject(mem_dc, prev);
+            } else {
+                self.draw_contents(hdc);
+            }
+            if !dib.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ::from(dib));
+            }
+            if !mem_dc.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+            }
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+
+    unsafe fn draw_contents(&self, hdc: windows::Win32::Graphics::Gdi::HDC) {
+        let surface = self.theme.surface_rgb();
+        let raised = self.theme.raised_surface_rgb();
+        let border = self.theme.border_rgb();
+        let text_primary = self.theme.text_primary_rgb();
+        let text_secondary = self.theme.text_secondary_rgb();
+        let accent = self.theme.accent_rgb();
+
+        let bg_brush = unsafe { CreateSolidBrush(COLORREF(surface.to_colorref_bgr())) };
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        };
+        unsafe {
+            let _ = FillRect(hdc, &full, bg_brush);
+            let _ = DeleteObject(HGDIOBJ::from(bg_brush));
+        }
+
+        let border_pen = unsafe { CreatePen(PS_SOLID, 1, COLORREF(border.to_colorref_bgr())) };
+        let hollow_brush = unsafe { CreateSolidBrush(COLORREF(surface.to_colorref_bgr())) };
+        unsafe {
+            let op = SelectObject(hdc, HGDIOBJ::from(border_pen));
+            let ob = SelectObject(hdc, HGDIOBJ::from(hollow_brush));
+            let _ = RoundRect(hdc, 0, 0, self.width, self.height, 12, 12);
+            SelectObject(hdc, op);
+            SelectObject(hdc, ob);
+            let _ = DeleteObject(HGDIOBJ::from(border_pen));
+            let _ = DeleteObject(HGDIOBJ::from(hollow_brush));
+        }
+
+        let font_bold = unsafe {
+            CreateFontW(
+                -15,
+                0,
+                0,
+                0,
+                FW_BOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Segoe UI"),
+            )
+        };
+        let font_item = unsafe {
+            CreateFontW(
+                -14,
+                0,
+                0,
+                0,
+                FW_MEDIUM.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Segoe UI"),
+            )
+        };
+
+        unsafe {
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let old_font = SelectObject(hdc, HGDIOBJ::from(font_bold));
+
+            SetTextColor(hdc, COLORREF(text_primary.to_colorref_bgr()));
+            let mut hdr_rc = RECT {
+                left: 16,
+                top: 12,
+                right: self.width - 16,
+                bottom: 36,
+            };
+            let mut hdr_u16: Vec<u16> = "Quick Settings".encode_utf16().collect();
+            let _ = DrawTextW(hdc, &mut hdr_u16, &mut hdr_rc, DT_SINGLELINE | DT_VCENTER);
+
+            SelectObject(hdc, HGDIOBJ::from(font_item));
+            SetTextColor(hdc, COLORREF(text_secondary.to_colorref_bgr()));
+            let bat = read_battery_status().unwrap_or_else(|| "AC".to_string());
+            let stats = format!(
+                "CPU {}%  •  RAM {:.1}/{:.1} GB  •  {bat}",
+                self.snapshot.cpu_percent, self.snapshot.ram_used_gb, self.snapshot.ram_total_gb
+            );
+            let mut stats_rc = RECT {
+                left: 16,
+                top: 38,
+                right: self.width - 16,
+                bottom: 62,
+            };
+            let mut stats_u16: Vec<u16> = stats.encode_utf16().collect();
+            let _ = DrawTextW(
+                hdc,
+                &mut stats_u16,
+                &mut stats_rc,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+
+            let start_y = 74;
+            let row_h = 38;
+            for (idx, label) in self.row_labels().iter().enumerate() {
+                let y = start_y + (idx as i32) * row_h;
+                let hovered = self.hovered_row == Some(idx);
+                let row_brush = CreateSolidBrush(COLORREF(if hovered {
+                    raised.to_colorref_bgr()
+                } else {
+                    surface.to_colorref_bgr()
+                }));
+                let row_pen = CreatePen(
+                    PS_SOLID,
+                    1,
+                    COLORREF(if hovered {
+                        accent.to_colorref_bgr()
+                    } else {
+                        border.to_colorref_bgr()
+                    }),
+                );
+                let ob = SelectObject(hdc, HGDIOBJ::from(row_brush));
+                let op = SelectObject(hdc, HGDIOBJ::from(row_pen));
+                let _ = RoundRect(hdc, 14, y, self.width - 14, y + row_h - 4, 8, 8);
+                SelectObject(hdc, ob);
+                SelectObject(hdc, op);
+                let _ = DeleteObject(HGDIOBJ::from(row_brush));
+                let _ = DeleteObject(HGDIOBJ::from(row_pen));
+
+                SetTextColor(
+                    hdc,
+                    COLORREF(if hovered {
+                        accent.to_colorref_bgr()
+                    } else {
+                        text_primary.to_colorref_bgr()
+                    }),
+                );
+                let mut rc = RECT {
+                    left: 26,
+                    top: y,
+                    right: self.width - 26,
+                    bottom: y + row_h - 4,
+                };
+                let mut lbl_u16: Vec<u16> = label.encode_utf16().collect();
+                let _ = DrawTextW(
+                    hdc,
+                    &mut lbl_u16,
+                    &mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                );
+            }
+
+            SelectObject(hdc, old_font);
+            let _ = DeleteObject(HGDIOBJ::from(font_bold));
+            let _ = DeleteObject(HGDIOBJ::from(font_item));
+        }
+    }
+}
+
 struct ShellState {
     mode: ModeController,
     config: SlateConfig,
@@ -1589,6 +1937,7 @@ struct ShellState {
     dock: *mut DockState,
     launcher: *mut LauncherState,
     overview: *mut OverviewState,
+    quick_settings: *mut QuickSettingsState,
     hotkey_registered: bool,
     tray_added: bool,
     tray_icon: HICON,
@@ -1648,6 +1997,9 @@ impl ShellState {
         }
         if !self.overview.is_null() {
             unsafe { &mut *self.overview }.hide();
+        }
+        if !self.quick_settings.is_null() {
+            unsafe { &mut *self.quick_settings }.hide();
         }
         if !self.dock.is_null() {
             unsafe { &mut *self.dock }.hide_for_windows_mode();
@@ -1749,10 +2101,44 @@ impl ShellState {
                 }
             }
         }
+        if !self.quick_settings.is_null() {
+            let qs = unsafe { &mut *self.quick_settings };
+            qs.theme = self.config.theme.clone();
+            if qs.visible {
+                unsafe {
+                    let _ = InvalidateRect(Some(qs.hwnd), None, false);
+                }
+            }
+        }
 
         if let Some(path) = self.user_config_path.as_deref() {
             if let Err(err) = self.config.save_to_path(path) {
                 warn!(path = %path.display(), %err, "Failed to persist accent preference");
+            }
+        }
+    }
+
+    fn toggle_dock_autohide(&mut self) {
+        self.config.dock.auto_hide_when_apps_visible =
+            !self.config.dock.auto_hide_when_apps_visible;
+        let enabled = self.config.dock.auto_hide_when_apps_visible;
+        if !self.dock.is_null() {
+            let dk = unsafe { &mut *self.dock };
+            dk.auto_hide_enabled = enabled;
+            dk.update_visibility_now(false);
+        }
+        if !self.quick_settings.is_null() {
+            let qs = unsafe { &mut *self.quick_settings };
+            qs.auto_hide_enabled = enabled;
+            if qs.visible {
+                unsafe {
+                    let _ = InvalidateRect(Some(qs.hwnd), None, false);
+                }
+            }
+        }
+        if let Some(path) = self.user_config_path.as_deref() {
+            if let Err(err) = self.config.save_to_path(path) {
+                warn!(path = %path.display(), %err, "Failed to persist dock auto-hide setting");
             }
         }
     }
@@ -1811,6 +2197,13 @@ impl ShellState {
                 let _ = DestroyIcon(self.tray_icon);
                 self.tray_icon = HICON::default();
                 self.owns_tray_icon = false;
+            }
+            if !self.quick_settings.is_null() {
+                let hwnd = (*self.quick_settings).hwnd;
+                if !hwnd.is_invalid() {
+                    let _ = DestroyWindow(hwnd);
+                    (*self.quick_settings).hwnd = HWND::default();
+                }
             }
             if !self.overview.is_null() {
                 (*self.overview).clear_thumbnails();
@@ -1900,6 +2293,9 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
         appbar_registered: false,
         hover: None,
         tracking_mouse: false,
+        monitor: SystemMonitor::new(),
+        snapshot: SystemSnapshot::default(),
+        tick_count: 0,
     });
 
     let dock_items = DockItem::defaults();
@@ -1948,6 +2344,18 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
         top_offset: top_bar_height,
     });
 
+    let mut quick_settings_state = Box::new(QuickSettingsState {
+        controller_hwnd: HWND::default(),
+        hwnd: HWND::default(),
+        theme: config.slate_config.theme.clone(),
+        auto_hide_enabled: config.slate_config.dock.auto_hide_when_apps_visible,
+        snapshot: SystemSnapshot::default(),
+        hovered_row: None,
+        visible: false,
+        width: 340,
+        height: 316,
+    });
+
     let mut state = Box::new(ShellState {
         mode: ModeController::new(),
         config: config.slate_config,
@@ -1958,6 +2366,7 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
         dock: ptr::null_mut(),
         launcher: &mut *launcher_state,
         overview: &mut *overview_state,
+        quick_settings: &mut *quick_settings_state,
         hotkey_registered: false,
         tray_added: false,
         tray_icon: HICON::default(),
@@ -2000,6 +2409,7 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
     top_bar_state.controller_hwnd = controller_hwnd;
     dock_state.controller_hwnd = controller_hwnd;
     overview_state.controller_hwnd = controller_hwnd;
+    quick_settings_state.controller_hwnd = controller_hwnd;
 
     if state.config.top_bar.enabled {
         let tb_ptr: *mut TopBarState = &mut *top_bar_state;
@@ -2092,6 +2502,29 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
         state.overview = ov_ptr;
     } else {
         state.overview = ptr::null_mut();
+    }
+
+    let qs_ptr: *mut QuickSettingsState = &mut *quick_settings_state;
+    if let Ok(hwnd) = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            QUICK_SETTINGS_CLASS,
+            w!("Slate Quick Settings"),
+            WS_POPUP,
+            0,
+            0,
+            quick_settings_state.width,
+            quick_settings_state.height,
+            None,
+            None,
+            Some(instance),
+            Some(qs_ptr.cast()),
+        )
+    } {
+        quick_settings_state.hwnd = hwnd;
+        state.quick_settings = qs_ptr;
+    } else {
+        state.quick_settings = ptr::null_mut();
     }
 
     match add_tray_icon(controller_hwnd, config.icon_path.as_deref()) {
@@ -2207,18 +2640,6 @@ fn format_local_clock() -> String {
         "{weekday} {} {month}  {:02}:{:02}",
         st.wDay, st.wHour, st.wMinute
     )
-}
-
-fn read_battery_status() -> Option<String> {
-    let mut status = SYSTEM_POWER_STATUS::default();
-    if unsafe { GetSystemPowerStatus(&mut status) }.is_err() {
-        return None;
-    }
-    if status.BatteryFlag == 128 || status.BatteryLifePercent == 255 {
-        return None;
-    }
-    let prefix = if status.ACLineStatus == 1 { "AC " } else { "" };
-    Some(format!("{prefix}{}%", status.BatteryLifePercent))
 }
 
 fn create_dib_bitmap(bgra: &[u8], width: i32, height: i32) -> Result<HBITMAP, String> {
@@ -2357,6 +2778,20 @@ fn register_window_classes(
     if unsafe { RegisterClassW(&overview_class) } == 0 {
         return Err(PlatformError {
             message: "Failed to register overview window class".to_string(),
+        });
+    }
+
+    let qs_class = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(quick_settings_wnd_proc),
+        hInstance: instance,
+        hCursor: cursor,
+        lpszClassName: QUICK_SETTINGS_CLASS,
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&qs_class) } == 0 {
+        return Err(PlatformError {
+            message: "Failed to register quick settings window class".to_string(),
         });
     }
 
@@ -2598,9 +3033,31 @@ unsafe extern "system" fn controller_wnd_proc(
             if !state.launcher.is_null() {
                 unsafe { &mut *state.launcher }.hide();
             }
+            if !state.quick_settings.is_null() {
+                unsafe { &mut *state.quick_settings }.hide();
+            }
             if !state.overview.is_null() {
                 unsafe { &mut *state.overview }.toggle();
             }
+            LRESULT(0)
+        }
+        WM_SLATE_TOGGLE_QUICK_SETTINGS => {
+            if !state.launcher.is_null() {
+                unsafe { &mut *state.launcher }.hide();
+            }
+            if !state.overview.is_null() {
+                unsafe { &mut *state.overview }.hide();
+            }
+            if !state.quick_settings.is_null() && !state.top_bar.is_null() {
+                let tb = unsafe { &*state.top_bar };
+                let anchor_x = tb.layout.status_rect.x + tb.layout.status_rect.w;
+                let top_y = tb.layout.height;
+                unsafe { &mut *state.quick_settings }.toggle(tb.snapshot, anchor_x, top_y);
+            }
+            LRESULT(0)
+        }
+        WM_SLATE_TOGGLE_DOCK_AUTOHIDE => {
+            state.toggle_dock_autohide();
             LRESULT(0)
         }
         WM_SLATE_REFRESH_WINDOWS => {
@@ -2782,6 +3239,10 @@ unsafe extern "system" fn top_bar_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_CLOCK_ID {
+                state.tick_count = state.tick_count.wrapping_add(1);
+                if state.tick_count % 2 == 0 {
+                    state.snapshot = state.monitor.sample();
+                }
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -2828,6 +3289,14 @@ unsafe extern "system" fn top_bar_wnd_proc(
                     let _ = PostMessageW(
                         Some(state.controller_hwnd),
                         WM_SLATE_TOGGLE_LAUNCHER,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                },
+                Some(TopBarAction::ToggleQuickSettings) => unsafe {
+                    let _ = PostMessageW(
+                        Some(state.controller_hwnd),
+                        WM_SLATE_TOGGLE_QUICK_SETTINGS,
                         WPARAM(0),
                         LPARAM(0),
                     );
@@ -3156,6 +3625,82 @@ unsafe extern "system" fn overview_wnd_proc(
         }
         WM_DESTROY => {
             state.clear_thumbnails();
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            state.hide();
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn quick_settings_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut QuickSettingsState };
+    if state_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let state = unsafe { &mut *state_ptr };
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            state.paint();
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            state.hide();
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                state.hide();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (_, y) = unpack_lparam_point(lparam);
+            let next = if y >= 74 {
+                let idx = ((y - 74) / 38) as usize;
+                (idx < 6).then_some(idx)
+            } else {
+                None
+            };
+            if next != state.hovered_row {
+                state.hovered_row = next;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (_, y) = unpack_lparam_point(lparam);
+            if y >= 74 {
+                let idx = ((y - 74) / 38) as usize;
+                if idx < 6 {
+                    state.activate_row(idx);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }

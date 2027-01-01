@@ -118,6 +118,7 @@ impl Default for ShellConfig {
 pub enum TopBarAction {
     ToggleOverview,
     ToggleLauncher,
+    ToggleQuickSettings,
     CycleAccent,
     ReturnToWindows,
 }
@@ -129,6 +130,7 @@ pub struct TopBarLayout {
     pub height: i32,
     pub overview_rect: UiRect,
     pub brand_rect: UiRect,
+    pub status_rect: UiRect,
     pub accent_rect: UiRect,
     pub return_rect: UiRect,
 }
@@ -152,11 +154,15 @@ impl TopBarLayout {
         let accent_w = btn_h;
         let accent_rect = UiRect::new(return_rect.x - gap - accent_w, btn_y, accent_w, btn_h);
 
+        let status_w = (height as f32 * 4.2).round().max(150.0) as i32;
+        let status_rect = UiRect::new(accent_rect.x - gap - status_w, btn_y, status_w, btn_h);
+
         Self {
             width,
             height,
             overview_rect,
             brand_rect,
+            status_rect,
             accent_rect,
             return_rect,
         }
@@ -167,6 +173,8 @@ impl TopBarLayout {
             Some(TopBarAction::ReturnToWindows)
         } else if self.accent_rect.contains(x, y) {
             Some(TopBarAction::CycleAccent)
+        } else if self.status_rect.contains(x, y) {
+            Some(TopBarAction::ToggleQuickSettings)
         } else if self.overview_rect.contains(x, y) {
             Some(TopBarAction::ToggleOverview)
         } else if self.brand_rect.contains(x, y) {
@@ -499,6 +507,10 @@ mod tests {
         assert_eq!(
             layout.hit_test(layout.brand_rect.x + 6, layout.brand_rect.y + 4),
             Some(TopBarAction::ToggleLauncher)
+        );
+        assert_eq!(
+            layout.hit_test(layout.status_rect.x + 6, layout.status_rect.y + 4),
+            Some(TopBarAction::ToggleQuickSettings)
         );
         assert_eq!(layout.hit_test(960, 27), None);
     }

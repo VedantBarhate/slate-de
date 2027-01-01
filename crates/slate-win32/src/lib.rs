@@ -64,6 +64,8 @@ mod apps;
 mod dock_render;
 #[cfg(target_os = "windows")]
 mod imp;
+#[cfg(target_os = "windows")]
+mod sys_info;
 mod wallpaper;
 mod windows_inv;
 
