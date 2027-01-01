@@ -5,7 +5,8 @@
 
 use std::path::PathBuf;
 
-use slate_core::{ColorRgb, HotkeySpec};
+use slate_core::HotkeySpec;
+use slate_core::SlateConfig;
 
 /// Describes whether the current host supports native Windows shell operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,23 +22,25 @@ impl PlatformCapabilities {
     }
 }
 
-/// Configuration for the Phase 0 native Win32 shell controller.
+/// Configuration for the native Win32 shell controller.
 #[derive(Debug, Clone)]
 pub struct Phase0Config {
+    pub slate_config: SlateConfig,
     pub toggle_hotkey: HotkeySpec,
-    pub backdrop_color: ColorRgb,
     pub wallpaper_path: Option<PathBuf>,
     pub icon_path: Option<PathBuf>,
+    pub user_config_path: Option<PathBuf>,
     pub start_in_slate: bool,
 }
 
 impl Default for Phase0Config {
     fn default() -> Self {
         Self {
+            slate_config: SlateConfig::default(),
             toggle_hotkey: HotkeySpec::default_toggle(),
-            backdrop_color: ColorRgb::new(0x0B, 0x0D, 0x10),
             wallpaper_path: None,
             icon_path: None,
+            user_config_path: None,
             start_in_slate: false,
         }
     }
@@ -57,6 +60,7 @@ impl std::fmt::Display for PlatformError {
 
 impl std::error::Error for PlatformError {}
 
+mod dock_render;
 #[cfg(target_os = "windows")]
 mod imp;
 mod wallpaper;

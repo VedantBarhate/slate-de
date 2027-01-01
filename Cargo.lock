@@ -483,6 +483,8 @@ dependencies = [
  "image",
  "resvg",
  "slate-core",
+ "slate-ui",
+ "tiny-skia",
  "tracing",
  "windows",
 ]

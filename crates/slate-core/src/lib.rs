@@ -1,11 +1,34 @@
 //! Platform-agnostic core types for Slate: mode state machine, theme tokens,
-//! configuration loading, hotkey parsing, and shared service contracts.
+//! configuration loading/saving, accent presets, hotkey parsing, and shared contracts.
 
+use std::env;
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+/// Official accent presets proposed in `PROJECT.md`.
+pub const ACCENT_PRESETS: &[(&str, &str)] = &[
+    ("Violet", "#9B7CFA"),
+    ("Electric Blue", "#479BFF"),
+    ("Cyan", "#22D3EE"),
+    ("Emerald", "#34D399"),
+    ("Amber", "#F5B942"),
+    ("Crimson", "#F05263"),
+    ("Rose", "#F472B6"),
+    ("Silver", "#C5CBD4"),
+];
+
+/// Return the next accent preset `(name, hex)` after `current_hex`, wrapping around.
+pub fn next_accent_preset(current_hex: &str) -> (&'static str, &'static str) {
+    let idx = ACCENT_PRESETS
+        .iter()
+        .position(|(_, hex)| hex.eq_ignore_ascii_case(current_hex.trim()))
+        .map(|i| (i + 1) % ACCENT_PRESETS.len())
+        .unwrap_or(0);
+    ACCENT_PRESETS[idx]
+}
 
 /// Active desktop environment mode within the current Windows session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,10 +79,7 @@ impl ModeController {
 
     /// Begin transitioning to a specific target mode.
     pub fn begin_transition(&mut self, target: DesktopMode) -> Result<(), ModeError> {
-        if self.mode == DesktopMode::Transitioning {
-            return Err(ModeError::TransitionInProgress);
-        }
-        if target == DesktopMode::Transitioning {
+        if self.mode == DesktopMode::Transitioning || target == DesktopMode::Transitioning {
             return Err(ModeError::TransitionInProgress);
         }
         self.mode = DesktopMode::Transitioning;
@@ -81,11 +101,12 @@ impl ModeController {
     }
 }
 
-/// Errors encountered while loading or validating Slate configuration.
+/// Errors encountered while loading, saving, or validating Slate configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     Io(String),
     Parse(String),
+    Serialize(String),
     InvalidColor(String),
     InvalidHotkey(String),
 }
@@ -95,6 +116,7 @@ impl fmt::Display for ConfigError {
         match self {
             Self::Io(msg) => write!(f, "config I/O error: {msg}"),
             Self::Parse(msg) => write!(f, "config parse error: {msg}"),
+            Self::Serialize(msg) => write!(f, "config serialize error: {msg}"),
             Self::InvalidColor(val) => write!(f, "invalid hex color '{val}' (expected #RRGGBB)"),
             Self::InvalidHotkey(val) => write!(f, "invalid hotkey specification '{val}'"),
         }
@@ -272,7 +294,7 @@ impl fmt::Display for HotkeySpec {
 }
 
 /// Top-level Slate configuration matching `config/defaults.toml`.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SlateConfig {
     pub general: GeneralConfig,
@@ -286,10 +308,25 @@ impl SlateConfig {
         toml::from_str(contents).map_err(|err| ConfigError::Parse(err.to_string()))
     }
 
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        toml::to_string_pretty(self).map_err(|err| ConfigError::Serialize(err.to_string()))
+    }
+
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let contents =
             fs::read_to_string(path.as_ref()).map_err(|err| ConfigError::Io(err.to_string()))?;
         Self::from_toml_str(&contents)
+    }
+
+    pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|err| ConfigError::Io(err.to_string()))?;
+            }
+        }
+        let body = self.to_toml_string()?;
+        fs::write(path, body).map_err(|err| ConfigError::Io(err.to_string()))
     }
 
     /// Load configuration from `path`, falling back to built-in defaults on error.
@@ -299,10 +336,17 @@ impl SlateConfig {
             Err(err) => (Self::default(), Some(err)),
         }
     }
+
+    /// Resolve the default per-user configuration override path (`%APPDATA%\Slate\config.toml`).
+    pub fn user_config_path() -> Option<PathBuf> {
+        env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|dir| dir.join("Slate").join("config.toml"))
+    }
 }
 
 /// General behavior and shortcut settings.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct GeneralConfig {
     pub toggle_hotkey: String,
@@ -321,7 +365,7 @@ impl Default for GeneralConfig {
 }
 
 /// Default dark theme tokens matching `config/defaults.toml`.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ThemePalette {
     pub mode: String,
@@ -352,18 +396,42 @@ impl Default for ThemePalette {
 }
 
 impl ThemePalette {
-    /// Parse `background` into an RGB color, falling back to `#0B0D10`.
     pub fn background_rgb(&self) -> ColorRgb {
         ColorRgb::parse_hex(&self.background).unwrap_or(ColorRgb::new(0x0B, 0x0D, 0x10))
+    }
+
+    pub fn surface_rgb(&self) -> ColorRgb {
+        ColorRgb::parse_hex(&self.surface).unwrap_or(ColorRgb::new(0x14, 0x17, 0x1C))
+    }
+
+    pub fn raised_surface_rgb(&self) -> ColorRgb {
+        ColorRgb::parse_hex(&self.raised_surface).unwrap_or(ColorRgb::new(0x1C, 0x20, 0x27))
+    }
+
+    pub fn border_rgb(&self) -> ColorRgb {
+        ColorRgb::parse_hex(&self.border).unwrap_or(ColorRgb::new(0x2B, 0x31, 0x3B))
+    }
+
+    pub fn text_primary_rgb(&self) -> ColorRgb {
+        ColorRgb::parse_hex(&self.text_primary).unwrap_or(ColorRgb::new(0xF0, 0xF2, 0xF5))
+    }
+
+    pub fn text_secondary_rgb(&self) -> ColorRgb {
+        ColorRgb::parse_hex(&self.text_secondary).unwrap_or(ColorRgb::new(0xA0, 0xA8, 0xB5))
+    }
+
+    pub fn accent_rgb(&self) -> ColorRgb {
+        ColorRgb::parse_hex(&self.accent).unwrap_or(ColorRgb::new(0x9B, 0x7C, 0xFA))
     }
 }
 
 /// Persistent top bar configuration.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TopBarConfig {
     pub enabled: bool,
     pub height_px: u32,
+    pub reserve_work_area: bool,
     pub show_clock: bool,
     pub show_workspaces: bool,
     pub show_notifications: bool,
@@ -375,6 +443,7 @@ impl Default for TopBarConfig {
         Self {
             enabled: true,
             height_px: 32,
+            reserve_work_area: true,
             show_clock: true,
             show_workspaces: true,
             show_notifications: true,
@@ -384,7 +453,7 @@ impl Default for TopBarConfig {
 }
 
 /// Floating bottom application dock configuration.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DockConfig {
     pub enabled: bool,
@@ -435,6 +504,26 @@ mod tests {
         let raw = include_str!("../../../config/defaults.toml");
         let parsed = SlateConfig::from_toml_str(raw).expect("defaults.toml should parse");
         assert_eq!(parsed, SlateConfig::default());
+    }
+
+    #[test]
+    fn config_round_trips_toml() {
+        let mut cfg = SlateConfig::default();
+        cfg.theme.accent = "#479BFF".to_string();
+        let encoded = cfg.to_toml_string().expect("should serialize");
+        let decoded = SlateConfig::from_toml_str(&encoded).expect("should deserialize");
+        assert_eq!(decoded, cfg);
+    }
+
+    #[test]
+    fn cycles_accent_presets() {
+        let (name, hex) = next_accent_preset("#9B7CFA");
+        assert_eq!(name, "Electric Blue");
+        assert_eq!(hex, "#479BFF");
+
+        let (wrap_name, wrap_hex) = next_accent_preset("#C5CBD4");
+        assert_eq!(wrap_name, "Violet");
+        assert_eq!(wrap_hex, "#9B7CFA");
     }
 
     #[test]

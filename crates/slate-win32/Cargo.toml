@@ -15,6 +15,17 @@ all = "warn"
 image = { version = "0.25.6", default-features = false, features = ["png", "jpeg"] }
 resvg = { version = "0.45.1", default-features = false }
 slate-core = { path = "../slate-core" }
+slate-ui = { path = "../slate-ui" }
+tiny-skia = "0.11.4"
 tracing = "0.1"
-windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 # Win32 bindings (windows-rs) are added below via cargo add.

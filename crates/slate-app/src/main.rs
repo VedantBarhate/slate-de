@@ -1,4 +1,4 @@
-//! Slate desktop environment entry point (Phase 0 coexisting shell).
+//! Slate desktop environment entry point (Phase 1 core desktop shell).
 
 use std::env;
 use std::path::PathBuf;
@@ -34,6 +34,33 @@ fn find_default_config_path() -> PathBuf {
     resolve_asset_path("config/defaults.toml")
 }
 
+fn load_config_with_user_override() -> (SlateConfig, Option<PathBuf>) {
+    let defaults_path = find_default_config_path();
+    let (mut config, load_err) = SlateConfig::load_or_default(&defaults_path);
+    if let Some(err) = load_err {
+        warn!(path = %defaults_path.display(), %err, "Using built-in default configuration");
+    } else {
+        info!(path = %defaults_path.display(), "Loaded default configuration");
+    }
+
+    let user_path = SlateConfig::user_config_path();
+    if let Some(path) = user_path.as_deref() {
+        if path.exists() {
+            match SlateConfig::load_from_path(path) {
+                Ok(user_cfg) => {
+                    config = user_cfg;
+                    info!(path = %path.display(), "Loaded user configuration override");
+                }
+                Err(err) => {
+                    warn!(path = %path.display(), %err, "Ignoring invalid user config override");
+                }
+            }
+        }
+    }
+
+    (config, user_path)
+}
+
 fn main() {
     init_logging();
 
@@ -42,13 +69,7 @@ fn main() {
     let start_in_slate = args.iter().any(|a| a == "--start-in-slate");
 
     let caps = PlatformCapabilities::detect();
-    let config_path = find_default_config_path();
-    let (config, load_err) = SlateConfig::load_or_default(&config_path);
-    if let Some(err) = load_err {
-        warn!(path = %config_path.display(), %err, "Using built-in default configuration");
-    } else {
-        info!(path = %config_path.display(), "Loaded configuration");
-    }
+    let (config, user_config_path) = load_config_with_user_override();
 
     let toggle_hotkey = match HotkeySpec::parse(&config.general.toggle_hotkey) {
         Ok(spec) => spec,
@@ -59,7 +80,6 @@ fn main() {
     };
 
     let shell = ShellConfig::from_slate_config(&config);
-    let backdrop_color = shell.theme.background_rgb();
     let wallpaper_path = shell
         .theme
         .wallpaper
@@ -67,9 +87,14 @@ fn main() {
         .filter(|s| !s.trim().is_empty())
         .map(resolve_asset_path);
 
+    let icon_path = {
+        let resolved = resolve_asset_path("assets/icons/slate.ico");
+        resolved.exists().then_some(resolved)
+    };
+
     if print_config {
         println!(
-            "Slate v{} (Phase 0) — windows={} hotkey={} backdrop={} wallpaper={} accent={} start_in_slate={}",
+            "Slate v{} (Phase 1) — windows={} hotkey={} backdrop={} wallpaper={} accent={} top_bar={} dock={} start_in_slate={}",
             env!("CARGO_PKG_VERSION"),
             caps.is_windows,
             toggle_hotkey,
@@ -79,6 +104,8 @@ fn main() {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "none".to_string()),
             shell.theme.accent,
+            shell.top_bar_enabled,
+            shell.dock_enabled,
             start_in_slate,
         );
         return;
@@ -91,24 +118,22 @@ fn main() {
         backdrop = %shell.theme.background,
         wallpaper = ?wallpaper_path,
         accent = %shell.theme.accent,
-        "Starting Slate Phase 0 controller"
+        top_bar = shell.top_bar_enabled,
+        dock = shell.dock_enabled,
+        "Starting Slate Phase 1 shell"
     );
 
-    let icon_path = {
-        let resolved = resolve_asset_path("assets/icons/slate.ico");
-        resolved.exists().then_some(resolved)
-    };
-
     let phase0 = Phase0Config {
+        slate_config: config,
         toggle_hotkey,
-        backdrop_color,
         wallpaper_path,
         icon_path,
+        user_config_path,
         start_in_slate,
     };
 
     if let Err(err) = run_phase0_shell(phase0) {
-        error!(%err, "Slate Phase 0 shell failed");
+        error!(%err, "Slate shell failed");
         std::process::exit(1);
     }
 }

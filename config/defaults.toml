@@ -25,6 +25,7 @@ wallpaper = "assets/wallpapers/default.svg"
 [top_bar]
 enabled = true
 height_px = 32
+reserve_work_area = true
 show_clock = true
 show_workspaces = true
 show_notifications = true
