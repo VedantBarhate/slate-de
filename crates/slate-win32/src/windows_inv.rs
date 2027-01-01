@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::path::Path;
 
 use slate_core::WindowInfo;
+use slate_ui::SnapTarget;
 use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -20,8 +21,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    IsZoomed, PostMessageW, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER,
+    SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 struct EnumContext {
@@ -130,6 +132,48 @@ pub fn close_window_gracefully(hwnd_raw: isize) {
     if !hwnd.is_invalid() {
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Snap a native window to a target region on its current monitor's work area.
+pub fn snap_window(hwnd_raw: isize, target: SnapTarget) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    if hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        match target {
+            SnapTarget::Maximize => {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            SnapTarget::Restore => {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            SnapTarget::LeftHalf | SnapTarget::RightHalf => {
+                if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                    let work = mi.rcWork;
+                    let half_w = (work.right - work.left) / 2;
+                    let h = work.bottom - work.top;
+                    let x = if target == SnapTarget::LeftHalf {
+                        work.left
+                    } else {
+                        work.left + half_w
+                    };
+                    let _ = SetWindowPos(hwnd, None, x, work.top, half_w, h, SWP_NOZORDER);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
         }
     }
 }

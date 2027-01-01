@@ -116,6 +116,7 @@ impl Default for ShellConfig {
 /// Interactive controls available on the persistent top bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopBarAction {
+    ToggleOverview,
     ToggleLauncher,
     CycleAccent,
     ReturnToWindows,
@@ -126,6 +127,7 @@ pub enum TopBarAction {
 pub struct TopBarLayout {
     pub width: i32,
     pub height: i32,
+    pub overview_rect: UiRect,
     pub brand_rect: UiRect,
     pub accent_rect: UiRect,
     pub return_rect: UiRect,
@@ -136,20 +138,24 @@ impl TopBarLayout {
         let pad_x = (height as f32 * 0.34).round().max(12.0) as i32;
         let btn_h = (height as f32 * 0.66).round().max(22.0) as i32;
         let btn_y = (height - btn_h) / 2;
+        let gap = (height as f32 * 0.2).round().max(8.0) as i32;
 
-        let brand_w = (height as f32 * 2.6).round().max(92.0) as i32;
-        let brand_rect = UiRect::new(pad_x, btn_y, brand_w, btn_h);
+        let overview_w = (height as f32 * 2.7).round().max(104.0) as i32;
+        let overview_rect = UiRect::new(pad_x, btn_y, overview_w, btn_h);
+
+        let brand_w = (height as f32 * 2.0).round().max(76.0) as i32;
+        let brand_rect = UiRect::new(overview_rect.x + overview_w + gap, btn_y, brand_w, btn_h);
 
         let return_w = (height as f32 * 3.8).round().max(140.0) as i32;
         let return_rect = UiRect::new(width - pad_x - return_w, btn_y, return_w, btn_h);
 
         let accent_w = btn_h;
-        let gap = (height as f32 * 0.2).round().max(8.0) as i32;
         let accent_rect = UiRect::new(return_rect.x - gap - accent_w, btn_y, accent_w, btn_h);
 
         Self {
             width,
             height,
+            overview_rect,
             brand_rect,
             accent_rect,
             return_rect,
@@ -161,6 +167,8 @@ impl TopBarLayout {
             Some(TopBarAction::ReturnToWindows)
         } else if self.accent_rect.contains(x, y) {
             Some(TopBarAction::CycleAccent)
+        } else if self.overview_rect.contains(x, y) {
+            Some(TopBarAction::ToggleOverview)
         } else if self.brand_rect.contains(x, y) {
             Some(TopBarAction::ToggleLauncher)
         } else {
@@ -401,6 +409,74 @@ impl DockLayout {
     }
 }
 
+/// Snap target for native window placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapTarget {
+    LeftHalf,
+    RightHalf,
+    Maximize,
+    Restore,
+}
+
+/// Grid layout for the Activities overview window cards.
+#[derive(Debug, Clone)]
+pub struct OverviewLayout {
+    pub width: i32,
+    pub height: i32,
+    pub card_rects: Vec<UiRect>,
+}
+
+impl OverviewLayout {
+    pub fn compute(width: i32, height: i32, item_count: usize) -> Self {
+        if item_count == 0 {
+            return Self {
+                width,
+                height,
+                card_rects: Vec::new(),
+            };
+        }
+        let cols = if item_count <= 2 {
+            item_count as i32
+        } else if item_count <= 6 {
+            3
+        } else {
+            4
+        };
+        let rows = ((item_count as i32) + cols - 1) / cols;
+        let pad_x = 48;
+        let pad_top = 84;
+        let pad_bottom = 48;
+        let gap = 20;
+
+        let avail_w = (width - pad_x * 2 - gap * (cols - 1)).max(200);
+        let avail_h = (height - pad_top - pad_bottom - gap * (rows - 1)).max(160);
+        let card_w = (avail_w / cols).min(420);
+        let card_h = (avail_h / rows).min(260);
+
+        let total_w = cols * card_w + (cols - 1) * gap;
+        let start_x = (width - total_w) / 2;
+
+        let mut card_rects = Vec::with_capacity(item_count);
+        for i in 0..item_count {
+            let r = (i as i32) / cols;
+            let c = (i as i32) % cols;
+            let x = start_x + c * (card_w + gap);
+            let y = pad_top + r * (card_h + gap);
+            card_rects.push(UiRect::new(x, y, card_w, card_h));
+        }
+
+        Self {
+            width,
+            height,
+            card_rects,
+        }
+    }
+
+    pub fn hit_test(&self, x: i32, y: i32) -> Option<usize> {
+        self.card_rects.iter().position(|r| r.contains(x, y))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +491,10 @@ mod tests {
         assert_eq!(
             layout.hit_test(layout.accent_rect.x + 4, layout.accent_rect.y + 4),
             Some(TopBarAction::CycleAccent)
+        );
+        assert_eq!(
+            layout.hit_test(layout.overview_rect.x + 6, layout.overview_rect.y + 4),
+            Some(TopBarAction::ToggleOverview)
         );
         assert_eq!(
             layout.hit_test(layout.brand_rect.x + 6, layout.brand_rect.y + 4),

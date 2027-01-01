@@ -18,13 +18,18 @@ use slate_core::{
     ModeController, SlateConfig, ThemePalette, WindowInfo,
 };
 use slate_ui::{
-    build_dock_items, next_dock_visibility, DockItem, DockLayout, DockVisibility, TopBarAction,
-    TopBarLayout,
+    build_dock_items, next_dock_visibility, DockItem, DockLayout, DockVisibility, OverviewLayout,
+    SnapTarget, TopBarAction, TopBarLayout,
 };
 use tracing::{error, info, warn};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
@@ -41,8 +46,8 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
-    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_DOWN, VK_ESCAPE,
-    VK_F1, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
+    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ShellExecuteW, Shell_NotifyIconW, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
@@ -73,7 +78,7 @@ use crate::dock_render::render_dock_bgra;
 use crate::wallpaper::render_wallpaper_bgra;
 use crate::windows_inv::{
     close_window_gracefully, enumerate_app_windows, focus_or_restore_window,
-    is_foreground_fullscreen, maximize_window, minimize_window,
+    is_foreground_fullscreen, maximize_window, minimize_window, snap_window,
 };
 use crate::{Phase0Config, PlatformError};
 
@@ -87,6 +92,7 @@ const WM_SLATE_RETURN_WINDOWS: u32 = WM_APP + 2;
 const WM_SLATE_CYCLE_ACCENT: u32 = WM_APP + 3;
 const WM_SLATE_TOGGLE_LAUNCHER: u32 = WM_APP + 4;
 const WM_SLATE_REFRESH_WINDOWS: u32 = WM_APP + 5;
+const WM_SLATE_TOGGLE_OVERVIEW: u32 = WM_APP + 6;
 const WM_MOUSELEAVE_CODE: u32 = 0x02A3;
 
 const MENU_ID_TOGGLE: usize = 1001;
@@ -96,14 +102,17 @@ const MENU_ID_EXIT: usize = 1003;
 const DOCK_MENU_FOCUS: u32 = 2001;
 const DOCK_MENU_MINIMIZE: u32 = 2002;
 const DOCK_MENU_MAXIMIZE: u32 = 2003;
-const DOCK_MENU_CLOSE: u32 = 2004;
-const DOCK_MENU_NEW: u32 = 2005;
+const DOCK_MENU_SNAP_LEFT: u32 = 2004;
+const DOCK_MENU_SNAP_RIGHT: u32 = 2005;
+const DOCK_MENU_CLOSE: u32 = 2006;
+const DOCK_MENU_NEW: u32 = 2007;
 
 const CONTROLLER_CLASS: PCWSTR = w!("SlateControllerWindow");
 const BACKDROP_CLASS: PCWSTR = w!("SlateBackdropWindow");
 const TOP_BAR_CLASS: PCWSTR = w!("SlateTopBarWindow");
 const DOCK_CLASS: PCWSTR = w!("SlateDockWindow");
 const LAUNCHER_CLASS: PCWSTR = w!("SlateLauncherWindow");
+const OVERVIEW_CLASS: PCWSTR = w!("SlateOverviewWindow");
 
 static mut GLOBAL_CONTROLLER_HWND: isize = 0;
 
@@ -374,14 +383,14 @@ impl TopBarState {
             let _ = SetBkMode(hdc, TRANSPARENT);
             let old_font = SelectObject(hdc, HGDIOBJ::from(font_bold));
 
-            // Left: Slate / Apps launcher button
-            let br = self.layout.brand_rect;
-            if self.hover == Some(TopBarAction::ToggleLauncher) {
+            // Left: Activities overview button
+            let ov = self.layout.overview_rect;
+            if self.hover == Some(TopBarAction::ToggleOverview) {
                 let hover_brush = CreateSolidBrush(COLORREF(raised.to_colorref_bgr()));
                 let hover_pen = CreatePen(PS_SOLID, 1, COLORREF(border.to_colorref_bgr()));
                 let ob = SelectObject(hdc, HGDIOBJ::from(hover_brush));
                 let op = SelectObject(hdc, HGDIOBJ::from(hover_pen));
-                let _ = RoundRect(hdc, br.x, br.y, br.x + br.w, br.y + br.h, corner, corner);
+                let _ = RoundRect(hdc, ov.x, ov.y, ov.x + ov.w, ov.y + ov.h, corner, corner);
                 SelectObject(hdc, ob);
                 SelectObject(hdc, op);
                 let _ = DeleteObject(HGDIOBJ::from(hover_brush));
@@ -395,9 +404,9 @@ impl TopBarState {
             let cy = bar_h / 2;
             let _ = RoundRect(
                 hdc,
-                br.x + 8,
+                ov.x + 8,
                 cy - dot_r,
-                br.x + 8 + dot_r * 2,
+                ov.x + 8 + dot_r * 2,
                 cy + dot_r,
                 dot_r * 2,
                 dot_r * 2,
@@ -407,19 +416,42 @@ impl TopBarState {
             let _ = DeleteObject(HGDIOBJ::from(dot_brush));
             let _ = DeleteObject(HGDIOBJ::from(dot_pen));
 
+            let mut ov_rc = RECT {
+                left: ov.x + dot_r * 2 + 16,
+                top: 0,
+                right: ov.x + ov.w,
+                bottom: bar_h - 1,
+            };
+            SetTextColor(hdc, COLORREF(text_primary.to_colorref_bgr()));
+            let mut ov_text: Vec<u16> = "Activities".encode_utf16().collect();
+            let _ = DrawTextW(hdc, &mut ov_text, &mut ov_rc, DT_SINGLELINE | DT_VCENTER);
+
+            // Apps launcher button
+            let br = self.layout.brand_rect;
+            if self.hover == Some(TopBarAction::ToggleLauncher) {
+                let hover_brush = CreateSolidBrush(COLORREF(raised.to_colorref_bgr()));
+                let hover_pen = CreatePen(PS_SOLID, 1, COLORREF(border.to_colorref_bgr()));
+                let ob = SelectObject(hdc, HGDIOBJ::from(hover_brush));
+                let op = SelectObject(hdc, HGDIOBJ::from(hover_pen));
+                let _ = RoundRect(hdc, br.x, br.y, br.x + br.w, br.y + br.h, corner, corner);
+                SelectObject(hdc, ob);
+                SelectObject(hdc, op);
+                let _ = DeleteObject(HGDIOBJ::from(hover_brush));
+                let _ = DeleteObject(HGDIOBJ::from(hover_pen));
+            }
             let mut brand_rc = RECT {
-                left: br.x + dot_r * 2 + 16,
+                left: br.x,
                 top: 0,
                 right: br.x + br.w,
                 bottom: bar_h - 1,
             };
-            SetTextColor(hdc, COLORREF(text_primary.to_colorref_bgr()));
+            SetTextColor(hdc, COLORREF(text_secondary.to_colorref_bgr()));
             let mut brand_text: Vec<u16> = "Apps".encode_utf16().collect();
             let _ = DrawTextW(
                 hdc,
                 &mut brand_text,
                 &mut brand_rc,
-                DT_SINGLELINE | DT_VCENTER,
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER,
             );
 
             // Center: Real live system clock (bold)
@@ -834,6 +866,18 @@ impl DockState {
                 let _ = AppendMenuW(
                     menu,
                     MF_STRING,
+                    DOCK_MENU_SNAP_LEFT as usize,
+                    w!("Snap Left"),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    DOCK_MENU_SNAP_RIGHT as usize,
+                    w!("Snap Right"),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
                     DOCK_MENU_CLOSE as usize,
                     w!("Close Window"),
                 );
@@ -864,6 +908,8 @@ impl DockState {
                     DOCK_MENU_FOCUS => focus_or_restore_window(hwnd_raw),
                     DOCK_MENU_MINIMIZE => minimize_window(hwnd_raw),
                     DOCK_MENU_MAXIMIZE => maximize_window(hwnd_raw),
+                    DOCK_MENU_SNAP_LEFT => snap_window(hwnd_raw, SnapTarget::LeftHalf),
+                    DOCK_MENU_SNAP_RIGHT => snap_window(hwnd_raw, SnapTarget::RightHalf),
                     DOCK_MENU_CLOSE => close_window_gracefully(hwnd_raw),
                     DOCK_MENU_NEW => launch_shell_target(&item.command, &item.label),
                     _ => {}
@@ -1176,6 +1222,363 @@ impl LauncherState {
     }
 }
 
+struct OverviewState {
+    controller_hwnd: HWND,
+    hwnd: HWND,
+    theme: ThemePalette,
+    windows: Vec<WindowInfo>,
+    layout: OverviewLayout,
+    selected: usize,
+    visible: bool,
+    thumbnails: Vec<isize>,
+    width: i32,
+    height: i32,
+    top_offset: i32,
+}
+
+impl OverviewState {
+    fn toggle(&mut self) {
+        if self.visible {
+            self.hide();
+        } else {
+            self.show();
+        }
+    }
+
+    fn show(&mut self) {
+        if self.hwnd.is_invalid() {
+            return;
+        }
+        let (sw, sh) = primary_screen_size();
+        let top_bar_h = top_bar_height_for_screen(sh);
+        self.top_offset = top_bar_h;
+        self.width = sw;
+        self.height = (sh - top_bar_h).max(200);
+        self.windows = enumerate_app_windows();
+        self.layout = OverviewLayout::compute(self.width, self.height, self.windows.len());
+        self.selected = 0;
+        self.visible = true;
+
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                self.top_offset,
+                self.width,
+                self.height,
+                windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0),
+            );
+            let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        self.rebuild_thumbnails();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn hide(&mut self) {
+        self.clear_thumbnails();
+        if self.hwnd.is_invalid() || !self.visible {
+            return;
+        }
+        self.visible = false;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    fn clear_thumbnails(&mut self) {
+        for thumb in self.thumbnails.drain(..) {
+            if thumb != 0 {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(thumb);
+                }
+            }
+        }
+    }
+
+    fn rebuild_thumbnails(&mut self) {
+        self.clear_thumbnails();
+        if !self.visible || self.hwnd.is_invalid() {
+            return;
+        }
+        for (win, rect) in self.windows.iter().zip(self.layout.card_rects.iter()) {
+            if win.minimized {
+                continue;
+            }
+            let src = HWND(win.hwnd_raw as *mut core::ffi::c_void);
+            if let Ok(thumb) = unsafe { DwmRegisterThumbnail(self.hwnd, src) } {
+                let props = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_RECTDESTINATION
+                        | DWM_TNP_VISIBLE
+                        | DWM_TNP_OPACITY
+                        | DWM_TNP_SOURCECLIENTAREAONLY,
+                    rcDestination: RECT {
+                        left: rect.x + 10,
+                        top: rect.y + 38,
+                        right: rect.x + rect.w - 10,
+                        bottom: rect.y + rect.h - 10,
+                    },
+                    opacity: 255,
+                    fVisible: true.into(),
+                    fSourceClientAreaOnly: false.into(),
+                    ..Default::default()
+                };
+                unsafe {
+                    let _ = DwmUpdateThumbnailProperties(thumb, &props);
+                }
+                self.thumbnails.push(thumb);
+            }
+        }
+    }
+
+    fn focus_selected(&mut self) {
+        if let Some(win) = self.windows.get(self.selected) {
+            let hwnd_raw = win.hwnd_raw;
+            self.hide();
+            focus_or_restore_window(hwnd_raw);
+        }
+    }
+
+    fn snap_selected(&mut self, target: SnapTarget) {
+        if let Some(win) = self.windows.get(self.selected) {
+            let hwnd_raw = win.hwnd_raw;
+            self.hide();
+            snap_window(hwnd_raw, target);
+        }
+    }
+
+    fn close_selected(&mut self) {
+        if let Some(win) = self.windows.get(self.selected) {
+            close_window_gracefully(win.hwnd_raw);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(self.controller_hwnd),
+                    WM_SLATE_REFRESH_WINDOWS,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    fn paint(&self) {
+        if self.hwnd.is_invalid() {
+            return;
+        }
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(self.hwnd, &mut ps);
+            let mem_dc = CreateCompatibleDC(Some(hdc));
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: self.width,
+                    biHeight: -self.height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+            let dib = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .unwrap_or_default();
+            if !mem_dc.is_invalid() && !dib.is_invalid() {
+                let prev = SelectObject(mem_dc, HGDIOBJ::from(dib));
+                self.draw_contents(mem_dc);
+                let _ = BitBlt(
+                    hdc,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    Some(mem_dc),
+                    0,
+                    0,
+                    SRCCOPY,
+                );
+                SelectObject(mem_dc, prev);
+            } else {
+                self.draw_contents(hdc);
+            }
+            if !dib.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ::from(dib));
+            }
+            if !mem_dc.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+            }
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+
+    unsafe fn draw_contents(&self, hdc: windows::Win32::Graphics::Gdi::HDC) {
+        let bg = self.theme.background_rgb();
+        let surface = self.theme.surface_rgb();
+        let raised = self.theme.raised_surface_rgb();
+        let border = self.theme.border_rgb();
+        let text_primary = self.theme.text_primary_rgb();
+        let text_secondary = self.theme.text_secondary_rgb();
+        let accent = self.theme.accent_rgb();
+
+        let bg_brush = unsafe { CreateSolidBrush(COLORREF(bg.to_colorref_bgr())) };
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        };
+        unsafe {
+            let _ = FillRect(hdc, &full, bg_brush);
+            let _ = DeleteObject(HGDIOBJ::from(bg_brush));
+        }
+
+        let font_title = unsafe {
+            CreateFontW(
+                -18,
+                0,
+                0,
+                0,
+                FW_BOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Segoe UI"),
+            )
+        };
+        let font_card = unsafe {
+            CreateFontW(
+                -14,
+                0,
+                0,
+                0,
+                FW_BOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Segoe UI"),
+            )
+        };
+
+        unsafe {
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let old_font = SelectObject(hdc, HGDIOBJ::from(font_title));
+
+            SetTextColor(hdc, COLORREF(text_primary.to_colorref_bgr()));
+            let mut hdr_rc = RECT {
+                left: 48,
+                top: 24,
+                right: self.width - 48,
+                bottom: 62,
+            };
+            let header = if self.windows.is_empty() {
+                "Activities Overview — No open windows".to_string()
+            } else {
+                format!(
+                    "Activities Overview ({} windows) — Arrows: select  •  Enter: focus  •  L/R/M: snap  •  Del: close",
+                    self.windows.len()
+                )
+            };
+            let mut hdr_u16: Vec<u16> = header.encode_utf16().collect();
+            let _ = DrawTextW(
+                hdc,
+                &mut hdr_u16,
+                &mut hdr_rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+            );
+
+            SelectObject(hdc, HGDIOBJ::from(font_card));
+            for (idx, (win, rect)) in self
+                .windows
+                .iter()
+                .zip(self.layout.card_rects.iter())
+                .enumerate()
+            {
+                let is_sel = idx == self.selected;
+                let card_bg = if is_sel { raised } else { surface };
+                let card_border = if is_sel { accent } else { border };
+                let c_brush = CreateSolidBrush(COLORREF(card_bg.to_colorref_bgr()));
+                let c_pen = CreatePen(
+                    PS_SOLID,
+                    if is_sel { 2 } else { 1 },
+                    COLORREF(card_border.to_colorref_bgr()),
+                );
+                let ob = SelectObject(hdc, HGDIOBJ::from(c_brush));
+                let op = SelectObject(hdc, HGDIOBJ::from(c_pen));
+                let _ = RoundRect(
+                    hdc,
+                    rect.x,
+                    rect.y,
+                    rect.x + rect.w,
+                    rect.y + rect.h,
+                    12,
+                    12,
+                );
+                SelectObject(hdc, ob);
+                SelectObject(hdc, op);
+                let _ = DeleteObject(HGDIOBJ::from(c_brush));
+                let _ = DeleteObject(HGDIOBJ::from(c_pen));
+
+                SetTextColor(
+                    hdc,
+                    COLORREF(if is_sel {
+                        accent.to_colorref_bgr()
+                    } else {
+                        text_primary.to_colorref_bgr()
+                    }),
+                );
+                let mut title_rc = RECT {
+                    left: rect.x + 12,
+                    top: rect.y + 8,
+                    right: rect.x + rect.w - 12,
+                    bottom: rect.y + 32,
+                };
+                let mut title_u16: Vec<u16> = win.title.encode_utf16().collect();
+                let _ = DrawTextW(
+                    hdc,
+                    &mut title_u16,
+                    &mut title_rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                );
+
+                if win.minimized {
+                    SetTextColor(hdc, COLORREF(text_secondary.to_colorref_bgr()));
+                    let mut min_rc = RECT {
+                        left: rect.x + 12,
+                        top: rect.y + 40,
+                        right: rect.x + rect.w - 12,
+                        bottom: rect.y + rect.h - 12,
+                    };
+                    let mut min_u16: Vec<u16> = "Minimized".encode_utf16().collect();
+                    let _ = DrawTextW(
+                        hdc,
+                        &mut min_u16,
+                        &mut min_rc,
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                    );
+                }
+            }
+
+            SelectObject(hdc, old_font);
+            let _ = DeleteObject(HGDIOBJ::from(font_title));
+            let _ = DeleteObject(HGDIOBJ::from(font_card));
+        }
+    }
+}
+
 struct ShellState {
     mode: ModeController,
     config: SlateConfig,
@@ -1185,6 +1588,7 @@ struct ShellState {
     top_bar: *mut TopBarState,
     dock: *mut DockState,
     launcher: *mut LauncherState,
+    overview: *mut OverviewState,
     hotkey_registered: bool,
     tray_added: bool,
     tray_icon: HICON,
@@ -1241,6 +1645,9 @@ impl ShellState {
         self.remove_window_hooks();
         if !self.launcher.is_null() {
             unsafe { &mut *self.launcher }.hide();
+        }
+        if !self.overview.is_null() {
+            unsafe { &mut *self.overview }.hide();
         }
         if !self.dock.is_null() {
             unsafe { &mut *self.dock }.hide_for_windows_mode();
@@ -1333,6 +1740,15 @@ impl ShellState {
                 }
             }
         }
+        if !self.overview.is_null() {
+            let ov = unsafe { &mut *self.overview };
+            ov.theme = self.config.theme.clone();
+            if ov.visible {
+                unsafe {
+                    let _ = InvalidateRect(Some(ov.hwnd), None, false);
+                }
+            }
+        }
 
         if let Some(path) = self.user_config_path.as_deref() {
             if let Err(err) = self.config.save_to_path(path) {
@@ -1395,6 +1811,14 @@ impl ShellState {
                 let _ = DestroyIcon(self.tray_icon);
                 self.tray_icon = HICON::default();
                 self.owns_tray_icon = false;
+            }
+            if !self.overview.is_null() {
+                (*self.overview).clear_thumbnails();
+                let hwnd = (*self.overview).hwnd;
+                if !hwnd.is_invalid() {
+                    let _ = DestroyWindow(hwnd);
+                    (*self.overview).hwnd = HWND::default();
+                }
             }
             if !self.launcher.is_null() {
                 let hwnd = (*self.launcher).hwnd;
@@ -1510,6 +1934,20 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
         height: 450,
     });
 
+    let mut overview_state = Box::new(OverviewState {
+        controller_hwnd: HWND::default(),
+        hwnd: HWND::default(),
+        theme: config.slate_config.theme.clone(),
+        windows: Vec::new(),
+        layout: OverviewLayout::compute(width, height, 0),
+        selected: 0,
+        visible: false,
+        thumbnails: Vec::new(),
+        width,
+        height: (height - top_bar_height).max(200),
+        top_offset: top_bar_height,
+    });
+
     let mut state = Box::new(ShellState {
         mode: ModeController::new(),
         config: config.slate_config,
@@ -1519,6 +1957,7 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
         top_bar: ptr::null_mut(),
         dock: ptr::null_mut(),
         launcher: &mut *launcher_state,
+        overview: &mut *overview_state,
         hotkey_registered: false,
         tray_added: false,
         tray_icon: HICON::default(),
@@ -1560,6 +1999,7 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
     }
     top_bar_state.controller_hwnd = controller_hwnd;
     dock_state.controller_hwnd = controller_hwnd;
+    overview_state.controller_hwnd = controller_hwnd;
 
     if state.config.top_bar.enabled {
         let tb_ptr: *mut TopBarState = &mut *top_bar_state;
@@ -1629,6 +2069,29 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
         state.launcher = ln_ptr;
     } else {
         state.launcher = ptr::null_mut();
+    }
+
+    let ov_ptr: *mut OverviewState = &mut *overview_state;
+    if let Ok(hwnd) = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            OVERVIEW_CLASS,
+            w!("Slate Activities Overview"),
+            WS_POPUP,
+            0,
+            top_bar_height,
+            width,
+            overview_state.height,
+            None,
+            None,
+            Some(instance),
+            Some(ov_ptr.cast()),
+        )
+    } {
+        overview_state.hwnd = hwnd;
+        state.overview = ov_ptr;
+    } else {
+        state.overview = ptr::null_mut();
     }
 
     match add_tray_icon(controller_hwnd, config.icon_path.as_deref()) {
@@ -1883,6 +2346,20 @@ fn register_window_classes(
         });
     }
 
+    let overview_class = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(overview_wnd_proc),
+        hInstance: instance,
+        hCursor: cursor,
+        lpszClassName: OVERVIEW_CLASS,
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&overview_class) } == 0 {
+        return Err(PlatformError {
+            message: "Failed to register overview window class".to_string(),
+        });
+    }
+
     Ok(())
 }
 
@@ -2109,8 +2586,20 @@ unsafe extern "system" fn controller_wnd_proc(
             LRESULT(0)
         }
         WM_SLATE_TOGGLE_LAUNCHER => {
+            if !state.overview.is_null() {
+                unsafe { &mut *state.overview }.hide();
+            }
             if !state.launcher.is_null() {
                 unsafe { &mut *state.launcher }.toggle();
+            }
+            LRESULT(0)
+        }
+        WM_SLATE_TOGGLE_OVERVIEW => {
+            if !state.launcher.is_null() {
+                unsafe { &mut *state.launcher }.hide();
+            }
+            if !state.overview.is_null() {
+                unsafe { &mut *state.overview }.toggle();
             }
             LRESULT(0)
         }
@@ -2327,6 +2816,14 @@ unsafe extern "system" fn top_bar_wnd_proc(
         WM_LBUTTONUP => {
             let (x, y) = unpack_lparam_point(lparam);
             match state.layout.hit_test(x, y) {
+                Some(TopBarAction::ToggleOverview) => unsafe {
+                    let _ = PostMessageW(
+                        Some(state.controller_hwnd),
+                        WM_SLATE_TOGGLE_OVERVIEW,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                },
                 Some(TopBarAction::ToggleLauncher) => unsafe {
                     let _ = PostMessageW(
                         Some(state.controller_hwnd),
@@ -2560,6 +3057,105 @@ unsafe extern "system" fn launcher_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            state.hide();
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn overview_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverviewState };
+    if state_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let state = unsafe { &mut *state_ptr };
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            state.paint();
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            state.hide();
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let count = state.windows.len();
+            if vk == VK_ESCAPE.0 {
+                state.hide();
+            } else if vk == VK_RETURN.0 && count > 0 {
+                state.focus_selected();
+            } else if vk == VK_DELETE.0 && count > 0 {
+                state.close_selected();
+            } else if (vk == b'L' as u16) && count > 0 {
+                state.snap_selected(SnapTarget::LeftHalf);
+            } else if (vk == b'R' as u16) && count > 0 {
+                state.snap_selected(SnapTarget::RightHalf);
+            } else if (vk == b'M' as u16) && count > 0 {
+                state.snap_selected(SnapTarget::Maximize);
+            } else if (vk == VK_RIGHT.0 || vk == VK_DOWN.0) && count > 0 {
+                state.selected = (state.selected + 1) % count;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if (vk == VK_LEFT.0 || vk == VK_UP.0) && count > 0 {
+                state.selected = if state.selected == 0 {
+                    count - 1
+                } else {
+                    state.selected - 1
+                };
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = unpack_lparam_point(lparam);
+            if let Some(idx) = state.layout.hit_test(x, y) {
+                if idx != state.selected {
+                    state.selected = idx;
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = unpack_lparam_point(lparam);
+            if let Some(idx) = state.layout.hit_test(x, y) {
+                state.selected = idx;
+                state.focus_selected();
+            } else {
+                state.hide();
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            state.clear_thumbnails();
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
