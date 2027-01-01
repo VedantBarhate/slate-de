@@ -8,7 +8,7 @@ use std::path::Path;
 
 use slate_core::WindowInfo;
 use slate_ui::SnapTarget;
-use windows::core::{BOOL, PWSTR};
+use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
@@ -19,11 +19,11 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER,
-    SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, GWL_EXSTYLE, GW_OWNER, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, WM_CLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 struct EnumContext {
@@ -308,4 +308,65 @@ unsafe fn read_process_filename(pid: u32) -> Option<String> {
         .file_name()
         .and_then(|n| n.to_str())
         .map(|s| s.to_ascii_lowercase())
+}
+
+/// Show or hide the native Windows taskbar (`Shell_TrayWnd` and secondary taskbars).
+/// Always call with `visible = true` when returning to Windows mode or exiting.
+pub fn set_windows_taskbar_visible(visible: bool) {
+    let cmd = if visible { SW_SHOW } else { SW_HIDE };
+    unsafe {
+        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            if !primary.is_invalid() {
+                let _ = ShowWindow(primary, cmd);
+            }
+        }
+        let mut prev = HWND::default();
+        while let Ok(sec) = FindWindowExW(
+            None,
+            Some(prev),
+            w!("Shell_SecondaryTrayWnd"),
+            PCWSTR::null(),
+        ) {
+            if sec.is_invalid() {
+                break;
+            }
+            let _ = ShowWindow(sec, cmd);
+            prev = sec;
+        }
+    }
+}
+
+/// Show or hide the native Windows desktop icons (`SHELLDLL_DefView` inside
+/// `Progman` or `WorkerW`). Always call with `visible = true` on exit/return.
+pub fn set_windows_desktop_icons_visible(visible: bool) {
+    let cmd = if visible { SW_SHOW } else { SW_HIDE };
+    unsafe {
+        if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) {
+            if !progman.is_invalid() {
+                if let Ok(def_view) =
+                    FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+                {
+                    if !def_view.is_invalid() {
+                        let _ = ShowWindow(def_view, cmd);
+                        return;
+                    }
+                }
+            }
+        }
+        let mut worker = HWND::default();
+        while let Ok(w) = FindWindowExW(None, Some(worker), w!("WorkerW"), PCWSTR::null()) {
+            if w.is_invalid() {
+                break;
+            }
+            if let Ok(def_view) =
+                FindWindowExW(Some(w), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+            {
+                if !def_view.is_invalid() {
+                    let _ = ShowWindow(def_view, cmd);
+                    break;
+                }
+            }
+            worker = w;
+        }
+    }
 }

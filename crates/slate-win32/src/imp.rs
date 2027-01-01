@@ -78,7 +78,8 @@ use crate::sys_info::{read_battery_status, SystemMonitor, SystemSnapshot};
 use crate::wallpaper::render_wallpaper_bgra;
 use crate::windows_inv::{
     close_window_gracefully, enumerate_app_windows, focus_or_restore_window,
-    is_foreground_fullscreen, maximize_window, minimize_window, snap_window,
+    is_foreground_fullscreen, maximize_window, minimize_window, set_windows_desktop_icons_visible,
+    set_windows_taskbar_visible, snap_window,
 };
 use crate::{Phase0Config, PlatformError};
 
@@ -110,6 +111,7 @@ const DOCK_MENU_SNAP_LEFT: u32 = 2004;
 const DOCK_MENU_SNAP_RIGHT: u32 = 2005;
 const DOCK_MENU_CLOSE: u32 = 2006;
 const DOCK_MENU_NEW: u32 = 2007;
+const DOCK_MENU_PIN: u32 = 2008;
 
 const CONTROLLER_CLASS: PCWSTR = w!("SlateControllerWindow");
 const BACKDROP_CLASS: PCWSTR = w!("SlateBackdropWindow");
@@ -610,6 +612,8 @@ struct DockState {
     hwnd: HWND,
     items: Vec<DockItem>,
     pinned_apps: Vec<String>,
+    hide_windows_taskbar: bool,
+    align_left: bool,
     layout: DockLayout,
     theme: ThemePalette,
     hovered: Option<usize>,
@@ -768,6 +772,17 @@ impl DockState {
     }
 
     fn centered_position(&self) -> (i32, i32) {
+        let (sw, sh) = primary_screen_size();
+        if self.hide_windows_taskbar {
+            let x = if self.align_left {
+                14
+            } else {
+                (sw - self.layout.width) / 2
+            };
+            let y = sh - self.layout.height - 12;
+            return (x, y.max(48));
+        }
+
         let mut work = RECT::default();
         let ok = unsafe {
             SystemParametersInfoW(
@@ -778,11 +793,14 @@ impl DockState {
             )
         };
         if ok.is_ok() {
-            let x = work.left + ((work.right - work.left) - self.layout.width) / 2;
+            let x = if self.align_left {
+                work.left + 14
+            } else {
+                work.left + ((work.right - work.left) - self.layout.width) / 2
+            };
             let y = work.bottom - self.layout.height - 10;
             (x, y.max(work.top))
         } else {
-            let (sw, sh) = primary_screen_size();
             ((sw - self.layout.width) / 2, sh - self.layout.height - 58)
         }
     }
@@ -915,6 +933,16 @@ impl DockState {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             }
             let _ = AppendMenuW(menu, MF_STRING, DOCK_MENU_NEW as usize, w!("New Window"));
+            let is_pinned = self
+                .pinned_apps
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&item.command) || p.eq_ignore_ascii_case(&item.id));
+            let pin_label = if is_pinned {
+                w!("Unpin from Dock")
+            } else {
+                w!("Pin to Dock")
+            };
+            let _ = AppendMenuW(menu, MF_STRING, DOCK_MENU_PIN as usize, pin_label);
 
             let mut pt = POINT::default();
             let chosen = if GetCursorPos(&mut pt).is_ok() {
@@ -943,10 +971,13 @@ impl DockState {
                     DOCK_MENU_SNAP_RIGHT => snap_window(hwnd_raw, SnapTarget::RightHalf),
                     DOCK_MENU_CLOSE => close_window_gracefully(hwnd_raw),
                     DOCK_MENU_NEW => launch_shell_target(&item.command, &item.label),
+                    DOCK_MENU_PIN => self.toggle_pin(&item),
                     _ => {}
                 }
             } else if chosen == DOCK_MENU_NEW {
                 launch_shell_target(&item.command, &item.label);
+            } else if chosen == DOCK_MENU_PIN {
+                self.toggle_pin(&item);
             }
         }
         self.context_menu_open = false;
@@ -957,6 +988,25 @@ impl DockState {
                 WPARAM(0),
                 LPARAM(0),
             );
+        }
+    }
+
+    fn toggle_pin(&mut self, item: &DockItem) {
+        let target = if item.command.is_empty() {
+            item.id.clone()
+        } else {
+            item.command.clone()
+        };
+        if let Some(pos) = self
+            .pinned_apps
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(&target) || p.eq_ignore_ascii_case(&item.id))
+        {
+            self.pinned_apps.remove(pos);
+            info!(app = %item.label, "Unpinned app from dock");
+        } else {
+            self.pinned_apps.push(target);
+            info!(app = %item.label, "Pinned app to dock");
         }
     }
 }
@@ -1965,6 +2015,7 @@ struct ShellState {
     tray_added: bool,
     tray_icon: HICON,
     owns_tray_icon: bool,
+    taskbar_hidden: bool,
     win_event_hook_fg: HWINEVENTHOOK,
     win_event_hook_obj: HWINEVENTHOOK,
 }
@@ -1984,6 +2035,11 @@ impl ShellState {
     fn apply_mode(&mut self, target: DesktopMode) {
         match target {
             DesktopMode::Slate => {
+                if self.config.dock.hide_windows_taskbar {
+                    set_windows_taskbar_visible(false);
+                    set_windows_desktop_icons_visible(false);
+                    self.taskbar_hidden = true;
+                }
                 show_backdrop_at_bottom(self.backdrop_hwnd);
                 if !self.top_bar.is_null() {
                     unsafe { &mut *self.top_bar }.show();
@@ -2031,6 +2087,11 @@ impl ShellState {
             unsafe { &mut *self.top_bar }.hide();
         }
         hide_backdrop(self.backdrop_hwnd);
+        if self.taskbar_hidden {
+            set_windows_desktop_icons_visible(true);
+            set_windows_taskbar_visible(true);
+            self.taskbar_hidden = false;
+        }
     }
 
     fn recover_to_windows(&mut self) {
@@ -2362,6 +2423,12 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
         hwnd: HWND::default(),
         items: dock_items,
         pinned_apps: config.slate_config.dock.pinned_apps.clone(),
+        hide_windows_taskbar: config.slate_config.dock.hide_windows_taskbar,
+        align_left: config
+            .slate_config
+            .dock
+            .alignment
+            .eq_ignore_ascii_case("left"),
         layout: dock_layout,
         theme: config.slate_config.theme.clone(),
         hovered: None,
@@ -2430,6 +2497,7 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
         tray_added: false,
         tray_icon: HICON::default(),
         owns_tray_icon: false,
+        taskbar_hidden: false,
         win_event_hook_fg: HWINEVENTHOOK::default(),
         win_event_hook_obj: HWINEVENTHOOK::default(),
     });

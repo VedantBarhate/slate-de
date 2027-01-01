@@ -479,6 +479,8 @@ impl Default for TopBarConfig {
 pub struct DockConfig {
     pub enabled: bool,
     pub floating: bool,
+    pub hide_windows_taskbar: bool,
+    pub alignment: String,
     pub auto_hide_when_apps_visible: bool,
     pub edge_reveal_px: u32,
     pub reveal_delay_ms: u32,
@@ -491,6 +493,8 @@ impl Default for DockConfig {
         Self {
             enabled: true,
             floating: true,
+            hide_windows_taskbar: true,
+            alignment: "center".to_string(),
             auto_hide_when_apps_visible: true,
             edge_reveal_px: 4,
             reveal_delay_ms: 120,

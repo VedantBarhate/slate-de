@@ -34,6 +34,8 @@ show_system_tray = true
 [dock]
 enabled = true
 floating = true
+hide_windows_taskbar = true
+alignment = "center"
 auto_hide_when_apps_visible = true
 edge_reveal_px = 4
 reveal_delay_ms = 120
