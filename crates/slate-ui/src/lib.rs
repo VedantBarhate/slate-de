@@ -1,6 +1,6 @@
-//! Slate-owned desktop UI models, layout math, and hit-testing (platform-agnostic).
+//! Slate-owned desktop UI models, layout math, dock state machine, and hit-testing.
 
-use slate_core::{SlateConfig, ThemePalette};
+use slate_core::{SlateConfig, ThemePalette, WindowInfo};
 
 /// Simple integer rectangle in physical/surface pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,13 +24,44 @@ impl UiRect {
 /// Visibility state machine for the floating bottom application dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DockVisibility {
-    /// Visible over the empty desktop backdrop.
+    /// Visible over the empty desktop backdrop (or when all app windows are minimized).
     #[default]
     VisibleOnDesktop,
     /// Hidden because one or more non-minimized application windows are visible.
     AutoHidden,
     /// Temporarily revealed via bottom-edge pointer hover.
     RevealedByEdge,
+}
+
+/// Compute the next [`DockVisibility`] state given current window and pointer state.
+pub fn next_dock_visibility(
+    current: DockVisibility,
+    auto_hide_enabled: bool,
+    has_visible_app_windows: bool,
+    pointer_at_bottom_edge: bool,
+    pointer_in_dock: bool,
+    context_menu_open: bool,
+) -> DockVisibility {
+    if !auto_hide_enabled || !has_visible_app_windows {
+        return DockVisibility::VisibleOnDesktop;
+    }
+
+    match current {
+        DockVisibility::VisibleOnDesktop | DockVisibility::AutoHidden => {
+            if pointer_at_bottom_edge || context_menu_open {
+                DockVisibility::RevealedByEdge
+            } else {
+                DockVisibility::AutoHidden
+            }
+        }
+        DockVisibility::RevealedByEdge => {
+            if pointer_at_bottom_edge || pointer_in_dock || context_menu_open {
+                DockVisibility::RevealedByEdge
+            } else {
+                DockVisibility::AutoHidden
+            }
+        }
+    }
 }
 
 /// Top-level shell surface configuration.
@@ -42,7 +73,10 @@ pub struct ShellConfig {
     pub top_bar_reserve_work_area: bool,
     pub top_bar_show_clock: bool,
     pub dock_enabled: bool,
+    pub dock_auto_hide: bool,
     pub dock_edge_reveal_px: u32,
+    pub dock_reveal_delay_ms: u32,
+    pub dock_hide_delay_ms: u32,
 }
 
 impl ShellConfig {
@@ -54,7 +88,10 @@ impl ShellConfig {
             top_bar_reserve_work_area: config.top_bar.reserve_work_area,
             top_bar_show_clock: config.top_bar.show_clock,
             dock_enabled: config.dock.enabled,
-            dock_edge_reveal_px: config.dock.edge_reveal_px,
+            dock_auto_hide: config.dock.auto_hide_when_apps_visible,
+            dock_edge_reveal_px: config.dock.edge_reveal_px.max(2),
+            dock_reveal_delay_ms: config.dock.reveal_delay_ms,
+            dock_hide_delay_ms: config.dock.hide_delay_ms,
         }
     }
 }
@@ -68,7 +105,10 @@ impl Default for ShellConfig {
             top_bar_reserve_work_area: true,
             top_bar_show_clock: true,
             dock_enabled: true,
+            dock_auto_hide: true,
             dock_edge_reveal_px: 4,
+            dock_reveal_delay_ms: 120,
+            dock_hide_delay_ms: 350,
         }
     }
 }
@@ -76,6 +116,7 @@ impl Default for ShellConfig {
 /// Interactive controls available on the persistent top bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopBarAction {
+    ToggleLauncher,
     CycleAccent,
     ReturnToWindows,
 }
@@ -96,7 +137,7 @@ impl TopBarLayout {
         let btn_h = (height as f32 * 0.66).round().max(22.0) as i32;
         let btn_y = (height - btn_h) / 2;
 
-        let brand_w = (height as f32 * 2.4).round().max(80.0) as i32;
+        let brand_w = (height as f32 * 2.6).round().max(92.0) as i32;
         let brand_rect = UiRect::new(pad_x, btn_y, brand_w, btn_h);
 
         let return_w = (height as f32 * 3.8).round().max(140.0) as i32;
@@ -120,20 +161,23 @@ impl TopBarLayout {
             Some(TopBarAction::ReturnToWindows)
         } else if self.accent_rect.contains(x, y) {
             Some(TopBarAction::CycleAccent)
+        } else if self.brand_rect.contains(x, y) {
+            Some(TopBarAction::ToggleLauncher)
         } else {
             None
         }
     }
 }
 
-/// Icon glyph style for Phase 1 built-in pinned dock apps.
+/// Icon glyph style for floating dock apps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockGlyph {
     Files,
     Terminal,
     Notepad,
     Settings,
-    Generic,
+    Launcher,
+    Generic(char),
 }
 
 /// Entry displayed on the floating bottom dock.
@@ -142,44 +186,173 @@ pub struct DockItem {
     pub id: String,
     pub label: String,
     pub command: String,
+    pub process_names: Vec<String>,
     pub glyph: DockGlyph,
     pub running: bool,
+    pub active: bool,
+    pub window_count: usize,
+    pub hwnds: Vec<isize>,
+    pub is_launcher: bool,
 }
 
 impl DockItem {
-    /// Real default Windows applications for the Phase 1 floating dock.
+    /// Default pinned Windows applications for the floating dock.
     pub fn defaults() -> Vec<Self> {
         vec![
             Self {
                 id: "files".to_string(),
                 label: "File Explorer".to_string(),
                 command: "explorer.exe".to_string(),
+                process_names: vec!["explorer.exe".to_string()],
                 glyph: DockGlyph::Files,
                 running: false,
+                active: false,
+                window_count: 0,
+                hwnds: Vec::new(),
+                is_launcher: false,
             },
             Self {
                 id: "terminal".to_string(),
                 label: "Terminal".to_string(),
                 command: "powershell.exe".to_string(),
+                process_names: vec![
+                    "windowsterminal.exe".to_string(),
+                    "powershell.exe".to_string(),
+                    "pwsh.exe".to_string(),
+                    "cmd.exe".to_string(),
+                ],
                 glyph: DockGlyph::Terminal,
                 running: false,
+                active: false,
+                window_count: 0,
+                hwnds: Vec::new(),
+                is_launcher: false,
             },
             Self {
                 id: "notepad".to_string(),
                 label: "Notepad".to_string(),
                 command: "notepad.exe".to_string(),
+                process_names: vec!["notepad.exe".to_string()],
                 glyph: DockGlyph::Notepad,
                 running: false,
+                active: false,
+                window_count: 0,
+                hwnds: Vec::new(),
+                is_launcher: false,
             },
             Self {
                 id: "settings".to_string(),
                 label: "Windows Settings".to_string(),
                 command: "ms-settings:".to_string(),
+                process_names: vec!["systemsettings.exe".to_string()],
                 glyph: DockGlyph::Settings,
                 running: false,
+                active: false,
+                window_count: 0,
+                hwnds: Vec::new(),
+                is_launcher: false,
+            },
+            Self {
+                id: "apps".to_string(),
+                label: "Applications".to_string(),
+                command: String::new(),
+                process_names: Vec::new(),
+                glyph: DockGlyph::Launcher,
+                running: false,
+                active: false,
+                window_count: 0,
+                hwnds: Vec::new(),
+                is_launcher: true,
             },
         ]
     }
+}
+
+/// Build the live dock item list by matching open native windows to pinned apps
+/// and appending any additional running applications.
+pub fn build_dock_items(windows: &[WindowInfo]) -> Vec<DockItem> {
+    let mut items = DockItem::defaults();
+    let mut matched_processes: Vec<String> = Vec::new();
+
+    for item in &mut items {
+        if item.is_launcher {
+            continue;
+        }
+        for win in windows {
+            if item
+                .process_names
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&win.process_name))
+            {
+                item.running = true;
+                item.window_count += 1;
+                if win.foreground {
+                    item.active = true;
+                }
+                item.hwnds.push(win.hwnd_raw);
+                if !matched_processes
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&win.process_name))
+                {
+                    matched_processes.push(win.process_name.clone());
+                }
+            }
+        }
+    }
+
+    // Group remaining non-pinned running windows by process name.
+    let mut extra_items: Vec<DockItem> = Vec::new();
+    for win in windows {
+        if win.process_name.is_empty()
+            || matched_processes
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&win.process_name))
+        {
+            continue;
+        }
+
+        if let Some(existing) = extra_items
+            .iter_mut()
+            .find(|it| it.id.eq_ignore_ascii_case(&win.process_name))
+        {
+            existing.window_count += 1;
+            if win.foreground {
+                existing.active = true;
+            }
+            existing.hwnds.push(win.hwnd_raw);
+        } else {
+            let label = win
+                .process_name
+                .strip_suffix(".exe")
+                .unwrap_or(&win.process_name)
+                .to_string();
+            let initial = label
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase())
+                .unwrap_or('A');
+            extra_items.push(DockItem {
+                id: win.process_name.clone(),
+                label,
+                command: win.process_name.clone(),
+                process_names: vec![win.process_name.clone()],
+                glyph: DockGlyph::Generic(initial),
+                running: true,
+                active: win.foreground,
+                window_count: 1,
+                hwnds: vec![win.hwnd_raw],
+                is_launcher: false,
+            });
+        }
+    }
+
+    // Insert dynamic running apps right before the launcher button.
+    let launcher_pos = items
+        .iter()
+        .position(|it| it.is_launcher)
+        .unwrap_or(items.len());
+    items.splice(launcher_pos..launcher_pos, extra_items);
+    items
 }
 
 /// Geometry for the floating bottom application dock.
@@ -234,7 +407,7 @@ mod tests {
 
     #[test]
     fn top_bar_hit_test() {
-        let layout = TopBarLayout::compute(1920, 32);
+        let layout = TopBarLayout::compute(1920, 54);
         assert_eq!(
             layout.hit_test(layout.return_rect.x + 10, layout.return_rect.y + 4),
             Some(TopBarAction::ReturnToWindows)
@@ -243,15 +416,99 @@ mod tests {
             layout.hit_test(layout.accent_rect.x + 4, layout.accent_rect.y + 4),
             Some(TopBarAction::CycleAccent)
         );
-        assert_eq!(layout.hit_test(960, 16), None);
+        assert_eq!(
+            layout.hit_test(layout.brand_rect.x + 6, layout.brand_rect.y + 4),
+            Some(TopBarAction::ToggleLauncher)
+        );
+        assert_eq!(layout.hit_test(960, 27), None);
     }
 
     #[test]
     fn dock_layout_and_hit_test() {
-        let layout = DockLayout::compute(4);
+        let layout = DockLayout::compute(5);
         assert!(layout.width > 0 && layout.height == 64);
-        assert_eq!(layout.item_rects.len(), 4);
+        assert_eq!(layout.item_rects.len(), 5);
         assert_eq!(layout.hit_test(layout.item_rects[2].x + 5, 20), Some(2));
         assert_eq!(layout.hit_test(1, 1), None);
+    }
+
+    #[test]
+    fn dock_visibility_state_machine() {
+        // Empty desktop -> always visible
+        assert_eq!(
+            next_dock_visibility(DockVisibility::AutoHidden, true, false, false, false, false),
+            DockVisibility::VisibleOnDesktop
+        );
+        // Visible app window -> auto-hide
+        assert_eq!(
+            next_dock_visibility(
+                DockVisibility::VisibleOnDesktop,
+                true,
+                true,
+                false,
+                false,
+                false
+            ),
+            DockVisibility::AutoHidden
+        );
+        // Bottom edge hover -> reveal
+        assert_eq!(
+            next_dock_visibility(DockVisibility::AutoHidden, true, true, true, false, false),
+            DockVisibility::RevealedByEdge
+        );
+        // Stay revealed while pointer is in dock
+        assert_eq!(
+            next_dock_visibility(
+                DockVisibility::RevealedByEdge,
+                true,
+                true,
+                false,
+                true,
+                false
+            ),
+            DockVisibility::RevealedByEdge
+        );
+        // Hide once pointer leaves both edge and dock
+        assert_eq!(
+            next_dock_visibility(
+                DockVisibility::RevealedByEdge,
+                true,
+                true,
+                false,
+                false,
+                false
+            ),
+            DockVisibility::AutoHidden
+        );
+    }
+
+    #[test]
+    fn builds_dock_items_with_running_counts() {
+        let windows = vec![
+            WindowInfo {
+                hwnd_raw: 101,
+                title: "Untitled - Notepad".to_string(),
+                process_name: "notepad.exe".to_string(),
+                pid: 1,
+                minimized: false,
+                maximized: false,
+                foreground: true,
+            },
+            WindowInfo {
+                hwnd_raw: 202,
+                title: "Visual Studio Code".to_string(),
+                process_name: "code.exe".to_string(),
+                pid: 2,
+                minimized: false,
+                maximized: true,
+                foreground: false,
+            },
+        ];
+        let items = build_dock_items(&windows);
+        let notepad = items.iter().find(|it| it.id == "notepad").unwrap();
+        assert!(notepad.running && notepad.active && notepad.window_count == 1);
+        let code = items.iter().find(|it| it.id == "code.exe").unwrap();
+        assert!(code.running && !code.active && code.window_count == 1);
+        assert!(items.last().unwrap().is_launcher);
     }
 }

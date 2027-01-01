@@ -479,6 +479,38 @@ impl Default for DockConfig {
     }
 }
 
+/// Metadata for an eligible native top-level application window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub hwnd_raw: isize,
+    pub title: String,
+    /// Lowercase executable filename (e.g. `"notepad.exe"`).
+    pub process_name: String,
+    pub pid: u32,
+    pub minimized: bool,
+    pub maximized: bool,
+    pub foreground: bool,
+}
+
+/// Discovered Windows application or Start Menu shortcut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppEntry {
+    pub name: String,
+    /// Path to `.lnk` / `.exe` or shell URI.
+    pub launch_target: String,
+}
+
+/// Filter discovered apps by case-insensitive substring match against `name`.
+pub fn filter_apps<'a>(apps: &'a [AppEntry], query: &str) -> Vec<&'a AppEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return apps.iter().collect();
+    }
+    apps.iter()
+        .filter(|app| app.name.to_ascii_lowercase().contains(&q))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,5 +580,23 @@ mod tests {
         assert!(HotkeySpec::parse("Ctrl+Alt").is_err());
         assert!(HotkeySpec::parse("Ctrl+A+B").is_err());
         assert!(HotkeySpec::parse("Ctrl+F13").is_err());
+    }
+
+    #[test]
+    fn filters_apps_case_insensitively() {
+        let apps = vec![
+            AppEntry {
+                name: "Notepad".to_string(),
+                launch_target: "notepad.exe".to_string(),
+            },
+            AppEntry {
+                name: "Visual Studio Code".to_string(),
+                launch_target: "code.lnk".to_string(),
+            },
+        ];
+        assert_eq!(filter_apps(&apps, "").len(), 2);
+        let hits = filter_apps(&apps, "code");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "Visual Studio Code");
     }
 }

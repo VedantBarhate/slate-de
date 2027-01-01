@@ -30,11 +30,11 @@ pub fn render_dock_bgra(
         h as f32 - 1.0,
         layout.corner_radius,
     ) {
-        let mut fill = paint_rgba(surface, 236);
+        let mut fill = paint_rgba(surface, 238);
         fill.anti_alias = true;
         pixmap.fill_path(&pill, &fill, FillRule::Winding, Transform::identity(), None);
 
-        let mut stroke_paint = paint_rgba(border, 220);
+        let mut stroke_paint = paint_rgba(border, 225);
         stroke_paint.anti_alias = true;
         let stroke = Stroke {
             width: 1.0,
@@ -53,16 +53,18 @@ pub fn render_dock_bgra(
 
         if let Some(tile) = rounded_rect_path(tile_x, tile_y, tile_w, tile_h, 11.0) {
             let bg = if is_hovered {
-                paint_rgba(raised, 245)
+                paint_rgba(raised, 248)
+            } else if item.active {
+                paint_rgba(raised, 215)
             } else {
-                paint_rgba(raised, 150)
+                paint_rgba(raised, 145)
             };
             pixmap.fill_path(&tile, &bg, FillRule::Winding, Transform::identity(), None);
 
-            let rim = if is_hovered {
-                paint_rgba(accent, 190)
+            let rim = if is_hovered || item.active {
+                paint_rgba(accent, 210)
             } else {
-                paint_rgba(border, 120)
+                paint_rgba(border, 125)
             };
             let stroke = Stroke {
                 width: 1.0,
@@ -76,18 +78,29 @@ pub fn render_dock_bgra(
             item.glyph,
             tile_x + tile_w * 0.5,
             tile_y + tile_h * 0.5,
-            if is_hovered { accent } else { text_primary },
+            if is_hovered || item.active {
+                accent
+            } else {
+                text_primary
+            },
             accent,
         );
 
-        // Accent indicator dot/pill beneath running or hovered apps.
+        // Accent indicator pill/dots beneath running or hovered apps.
         if item.running || is_hovered {
-            let ind_w = if is_hovered { 16.0 } else { 8.0 };
+            let ind_w = if item.active || is_hovered {
+                16.0
+            } else if item.window_count > 1 {
+                12.0
+            } else {
+                6.0
+            };
             let ind_h = 3.0;
             let ind_x = tile_x + (tile_w - ind_w) * 0.5;
             let ind_y = h as f32 - 6.0;
             if let Some(ind) = rounded_rect_path(ind_x, ind_y, ind_w, ind_h, 1.5) {
-                let paint = paint_rgba(accent, 255);
+                let alpha = if item.active || is_hovered { 255 } else { 200 };
+                let paint = paint_rgba(accent, alpha);
                 pixmap.fill_path(&ind, &paint, FillRule::Winding, Transform::identity(), None);
             }
         }
@@ -151,7 +164,6 @@ fn draw_glyph(
 
     match glyph {
         DockGlyph::Files => {
-            // Simple folder outline.
             let mut pb = PathBuilder::new();
             pb.move_to(cx - 10.0, cy - 6.0);
             pb.line_to(cx - 3.0, cy - 6.0);
@@ -165,7 +177,6 @@ fn draw_glyph(
             }
         }
         DockGlyph::Terminal => {
-            // Prompt chevron `>_`
             let mut pb = PathBuilder::new();
             pb.move_to(cx - 8.0, cy - 5.5);
             pb.line_to(cx - 2.0, cy);
@@ -181,7 +192,6 @@ fn draw_glyph(
             }
         }
         DockGlyph::Notepad => {
-            // Document outline with two text lines.
             if let Some(doc) = rounded_rect_path(cx - 8.0, cy - 10.0, 16.0, 20.0, 2.5) {
                 pixmap.stroke_path(&doc, &fg_paint, &stroke, Transform::identity(), None);
             }
@@ -195,7 +205,6 @@ fn draw_glyph(
             }
         }
         DockGlyph::Settings => {
-            // Concentric gear-inspired ring + 4 cardinal ticks.
             if let Some(outer) = rounded_rect_path(cx - 7.0, cy - 7.0, 14.0, 14.0, 7.0) {
                 pixmap.stroke_path(&outer, &fg_paint, &stroke, Transform::identity(), None);
             }
@@ -221,12 +230,49 @@ fn draw_glyph(
                 pixmap.stroke_path(&p, &fg_paint, &stroke, Transform::identity(), None);
             }
         }
-        DockGlyph::Generic => {
-            if let Some(sq) = rounded_rect_path(cx - 7.5, cy - 7.5, 15.0, 15.0, 4.0) {
+        DockGlyph::Launcher => {
+            // 3x3 app grid dots
+            let offsets = [-6.5_f32, 0.0, 6.5];
+            for &dy in &offsets {
+                for &dx in &offsets {
+                    if let Some(dot) =
+                        rounded_rect_path(cx + dx - 2.0, cy + dy - 2.0, 4.0, 4.0, 1.2)
+                    {
+                        let paint = if dx == 0.0 && dy == 0.0 {
+                            &accent_paint
+                        } else {
+                            &fg_paint
+                        };
+                        pixmap.fill_path(
+                            dot_ref(&dot),
+                            paint,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        DockGlyph::Generic(_) => {
+            if let Some(sq) = rounded_rect_path(cx - 8.0, cy - 8.0, 16.0, 16.0, 4.5) {
                 pixmap.stroke_path(&sq, &fg_paint, &stroke, Transform::identity(), None);
+            }
+            if let Some(core) = rounded_rect_path(cx - 3.0, cy - 3.0, 6.0, 6.0, 2.0) {
+                pixmap.fill_path(
+                    &core,
+                    &accent_paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
             }
         }
     }
+}
+
+fn dot_ref(p: &Path) -> &Path {
+    p
 }
 
 #[cfg(test)]
@@ -240,7 +286,6 @@ mod tests {
         let theme = ThemePalette::default();
         let bgra = render_dock_bgra(&layout, &items, &theme, Some(1)).expect("dock should render");
         assert_eq!(bgra.len(), (layout.width * layout.height * 4) as usize);
-        // Center pixel should be non-transparent.
         let center_idx = (((layout.height / 2) * layout.width + layout.width / 2) * 4) as usize;
         assert!(bgra[center_idx + 3] > 0);
     }

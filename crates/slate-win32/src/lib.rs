@@ -60,10 +60,12 @@ impl std::fmt::Display for PlatformError {
 
 impl std::error::Error for PlatformError {}
 
+mod apps;
 mod dock_render;
 #[cfg(target_os = "windows")]
 mod imp;
 mod wallpaper;
+mod windows_inv;
 
 /// Run the Phase 0 coexisting-shell event loop (controller window, global
 /// toggle hotkey, system tray menu, and non-activating dark backdrop stacked
