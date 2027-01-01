@@ -18,8 +18,8 @@ use slate_core::{
     ModeController, SlateConfig, ThemePalette, WindowInfo,
 };
 use slate_ui::{
-    build_dock_items, next_dock_visibility, DockItem, DockLayout, DockVisibility, OverviewLayout,
-    SnapTarget, TopBarAction, TopBarLayout,
+    build_dock_items_with_pins, next_dock_visibility, DockItem, DockLayout, DockVisibility,
+    OverviewLayout, SnapTarget, TopBarAction, TopBarLayout,
 };
 use tracing::{error, info, warn};
 use windows::core::{w, PCWSTR};
@@ -95,6 +95,8 @@ const WM_SLATE_REFRESH_WINDOWS: u32 = WM_APP + 5;
 const WM_SLATE_TOGGLE_OVERVIEW: u32 = WM_APP + 6;
 const WM_SLATE_TOGGLE_QUICK_SETTINGS: u32 = WM_APP + 7;
 const WM_SLATE_TOGGLE_DOCK_AUTOHIDE: u32 = WM_APP + 8;
+const WM_SLATE_TOGGLE_CLOCK: u32 = WM_APP + 9;
+const WM_SLATE_OPEN_CONFIG: u32 = WM_APP + 10;
 const WM_MOUSELEAVE_CODE: u32 = 0x02A3;
 
 const MENU_ID_TOGGLE: usize = 1001;
@@ -607,6 +609,7 @@ struct DockState {
     controller_hwnd: HWND,
     hwnd: HWND,
     items: Vec<DockItem>,
+    pinned_apps: Vec<String>,
     layout: DockLayout,
     theme: ThemePalette,
     hovered: Option<usize>,
@@ -624,7 +627,7 @@ struct DockState {
 
 impl DockState {
     fn sync_windows(&mut self, windows: &[WindowInfo]) {
-        self.items = build_dock_items(windows);
+        self.items = build_dock_items_with_pins(windows, &self.pinned_apps);
         self.layout = DockLayout::compute(self.items.len());
         self.has_visible_windows = windows.iter().any(|w| !w.minimized);
         self.update_visibility_now(false);
@@ -1612,6 +1615,7 @@ struct QuickSettingsState {
     hwnd: HWND,
     theme: ThemePalette,
     auto_hide_enabled: bool,
+    show_clock: bool,
     snapshot: SystemSnapshot,
     hovered_row: Option<usize>,
     visible: bool,
@@ -1663,17 +1667,21 @@ impl QuickSettingsState {
         }
     }
 
-    fn row_labels(&self) -> [String; 6] {
+    fn row_labels(&self) -> [String; 7] {
         [
             format!("Accent Color: {}", self.theme.accent),
             format!(
                 "Dock Auto-hide: {}",
                 if self.auto_hide_enabled { "On" } else { "Off" }
             ),
+            format!(
+                "Top Bar Clock: {}",
+                if self.show_clock { "On" } else { "Off" }
+            ),
+            "Open Config File".to_string(),
             "Display Settings".to_string(),
             "Network & Wi-Fi Settings".to_string(),
             "Sound Settings".to_string(),
-            "All Windows Settings".to_string(),
         ]
     }
 
@@ -1695,21 +1703,36 @@ impl QuickSettingsState {
                     LPARAM(0),
                 );
             },
-            2 => {
-                self.hide();
-                launch_shell_target("ms-settings:display", "Display Settings");
-            }
+            2 => unsafe {
+                let _ = PostMessageW(
+                    Some(self.controller_hwnd),
+                    WM_SLATE_TOGGLE_CLOCK,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            },
             3 => {
                 self.hide();
-                launch_shell_target("ms-settings:network", "Network Settings");
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(self.controller_hwnd),
+                        WM_SLATE_OPEN_CONFIG,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
             }
             4 => {
                 self.hide();
-                launch_shell_target("ms-settings:sound", "Sound Settings");
+                launch_shell_target("ms-settings:display", "Display Settings");
             }
             5 => {
                 self.hide();
-                launch_shell_target("ms-settings:", "Windows Settings");
+                launch_shell_target("ms-settings:network", "Network Settings");
+            }
+            6 => {
+                self.hide();
+                launch_shell_target("ms-settings:sound", "Sound Settings");
             }
             _ => {}
         }
@@ -2143,6 +2166,40 @@ impl ShellState {
         }
     }
 
+    fn toggle_clock(&mut self) {
+        self.config.top_bar.show_clock = !self.config.top_bar.show_clock;
+        let show = self.config.top_bar.show_clock;
+        if !self.top_bar.is_null() {
+            let tb = unsafe { &mut *self.top_bar };
+            tb.show_clock = show;
+            unsafe {
+                let _ = InvalidateRect(Some(tb.hwnd), None, false);
+            }
+        }
+        if !self.quick_settings.is_null() {
+            let qs = unsafe { &mut *self.quick_settings };
+            qs.show_clock = show;
+            if qs.visible {
+                unsafe {
+                    let _ = InvalidateRect(Some(qs.hwnd), None, false);
+                }
+            }
+        }
+        if let Some(path) = self.user_config_path.as_deref() {
+            let _ = self.config.save_to_path(path);
+        }
+    }
+
+    fn open_user_config(&self) {
+        if let Some(path) = self.user_config_path.as_deref() {
+            if !path.exists() {
+                let _ = self.config.save_to_path(path);
+            }
+            let target = path.to_string_lossy().into_owned();
+            launch_shell_target(&target, "Slate Config");
+        }
+    }
+
     fn show_tray_menu(&mut self) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
@@ -2298,12 +2355,13 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
         tick_count: 0,
     });
 
-    let dock_items = DockItem::defaults();
+    let dock_items = build_dock_items_with_pins(&[], &config.slate_config.dock.pinned_apps);
     let dock_layout = DockLayout::compute(dock_items.len());
     let mut dock_state = Box::new(DockState {
         controller_hwnd: HWND::default(),
         hwnd: HWND::default(),
         items: dock_items,
+        pinned_apps: config.slate_config.dock.pinned_apps.clone(),
         layout: dock_layout,
         theme: config.slate_config.theme.clone(),
         hovered: None,
@@ -2349,11 +2407,12 @@ pub fn run_phase0_shell(config: Phase0Config) -> Result<(), PlatformError> {
         hwnd: HWND::default(),
         theme: config.slate_config.theme.clone(),
         auto_hide_enabled: config.slate_config.dock.auto_hide_when_apps_visible,
+        show_clock: config.slate_config.top_bar.show_clock,
         snapshot: SystemSnapshot::default(),
         hovered_row: None,
         visible: false,
         width: 340,
-        height: 316,
+        height: 354,
     });
 
     let mut state = Box::new(ShellState {
@@ -3060,6 +3119,14 @@ unsafe extern "system" fn controller_wnd_proc(
             state.toggle_dock_autohide();
             LRESULT(0)
         }
+        WM_SLATE_TOGGLE_CLOCK => {
+            state.toggle_clock();
+            LRESULT(0)
+        }
+        WM_SLATE_OPEN_CONFIG => {
+            state.open_user_config();
+            LRESULT(0)
+        }
         WM_SLATE_REFRESH_WINDOWS => {
             state.refresh_windows();
             LRESULT(0)
@@ -3678,7 +3745,7 @@ unsafe extern "system" fn quick_settings_wnd_proc(
             let (_, y) = unpack_lparam_point(lparam);
             let next = if y >= 74 {
                 let idx = ((y - 74) / 38) as usize;
-                (idx < 6).then_some(idx)
+                (idx < 7).then_some(idx)
             } else {
                 None
             };
@@ -3694,7 +3761,7 @@ unsafe extern "system" fn quick_settings_wnd_proc(
             let (_, y) = unpack_lparam_point(lparam);
             if y >= 74 {
                 let idx = ((y - 74) / 38) as usize;
-                if idx < 6 {
+                if idx < 7 {
                     state.activate_row(idx);
                 }
             }

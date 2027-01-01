@@ -158,6 +158,27 @@ impl ColorRgb {
     pub const fn to_colorref_bgr(self) -> u32 {
         ((self.b as u32) << 16) | ((self.g as u32) << 8) | (self.r as u32)
     }
+
+    /// Approximate WCAG relative luminance in `[0.0, 1.0]`.
+    pub fn relative_luminance(self) -> f32 {
+        let lin = |c: u8| {
+            let s = (c as f32) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(self.r) + 0.7152 * lin(self.g) + 0.0722 * lin(self.b)
+    }
+
+    /// WCAG contrast ratio (`>= 1.0`) between two colors.
+    pub fn contrast_ratio(self, other: Self) -> f32 {
+        let l1 = self.relative_luminance();
+        let l2 = other.relative_luminance();
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
 }
 
 /// Primary key component of a global hotkey binding.
@@ -598,5 +619,12 @@ mod tests {
         let hits = filter_apps(&apps, "code");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "Visual Studio Code");
+    }
+
+    #[test]
+    fn validates_accent_contrast_against_dark_surface() {
+        let surface = ThemePalette::default().surface_rgb();
+        let violet = ThemePalette::default().accent_rgb();
+        assert!(violet.contrast_ratio(surface) >= 4.5);
     }
 }

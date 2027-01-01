@@ -287,7 +287,57 @@ impl DockItem {
 /// Build the live dock item list by matching open native windows to pinned apps
 /// and appending any additional running applications.
 pub fn build_dock_items(windows: &[WindowInfo]) -> Vec<DockItem> {
+    build_dock_items_with_pins(windows, &[])
+}
+
+/// Build the live dock item list including user-configured `pinned_apps`
+/// (executable names or commands).
+pub fn build_dock_items_with_pins(windows: &[WindowInfo], pinned_apps: &[String]) -> Vec<DockItem> {
     let mut items = DockItem::defaults();
+
+    // Insert user-pinned apps before the launcher button if not already present.
+    let launcher_pos = items
+        .iter()
+        .position(|it| it.is_launcher)
+        .unwrap_or(items.len());
+    let mut custom_pins = Vec::new();
+    for pin in pinned_apps {
+        let trimmed = pin.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if items.iter().any(|it| {
+            it.id.eq_ignore_ascii_case(&lower)
+                || it.command.eq_ignore_ascii_case(&lower)
+                || it
+                    .process_names
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&lower))
+        }) {
+            continue;
+        }
+        let label = lower.strip_suffix(".exe").unwrap_or(&lower).to_string();
+        let initial = label
+            .chars()
+            .next()
+            .map(|c| c.to_ascii_uppercase())
+            .unwrap_or('A');
+        custom_pins.push(DockItem {
+            id: lower.clone(),
+            label,
+            command: trimmed.to_string(),
+            process_names: vec![lower],
+            glyph: DockGlyph::Generic(initial),
+            running: false,
+            active: false,
+            window_count: 0,
+            hwnds: Vec::new(),
+            is_launcher: false,
+        });
+    }
+    items.splice(launcher_pos..launcher_pos, custom_pins);
+
     let mut matched_processes: Vec<String> = Vec::new();
 
     for item in &mut items {
